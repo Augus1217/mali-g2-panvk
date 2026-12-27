@@ -1,0 +1,997 @@
+/*
+ * Copyright © 2021 Collabora Ltd.
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef PANVK_SHADER_H
+#define PANVK_SHADER_H
+
+#ifndef PAN_ARCH
+#error "PAN_ARCH must be defined"
+#endif
+
+#include "compiler/pan_compiler.h"
+
+#include "pan_desc.h"
+#include "pan_earlyzs.h"
+
+#include "poly/nir/poly_nir.h"
+
+#include "panvk_cmd_push_constant.h"
+#include "panvk_gs.h"
+#include "panvk_descriptor_set.h"
+#include "panvk_macros.h"
+#include "panvk_mempool.h"
+
+#include "vk_pipeline_layout.h"
+
+#include "vk_shader.h"
+
+extern const struct vk_device_shader_ops panvk_per_arch(device_shader_ops);
+
+#define MAX_RTS 8
+#if PAN_ARCH >= 10
+#define MAX_VS_ATTRIBS 32
+#else
+#define MAX_VS_ATTRIBS 16
+#endif
+
+#if PAN_ARCH < 9
+
+/* We could theoretically use the MAX_PER_SET values here (except for UBOs
+ * where we're really limited to 256 on the shader side), but on Bifrost we
+ * have to copy some tables around, which comes at an extra memory/processing
+ * cost, so let's pick something smaller. */
+#define MAX_PER_STAGE_SAMPLED_IMAGES 256
+#define MAX_PER_STAGE_SAMPLERS 128
+#define MAX_PER_STAGE_UNIFORM_BUFFERS MAX_PER_SET_UNIFORM_BUFFERS
+#define MAX_PER_STAGE_STORAGE_BUFFERS 64
+#define MAX_PER_STAGE_STORAGE_IMAGES 32
+#define MAX_PER_STAGE_INPUT_ATTACHMENTS MAX_PER_SET_INPUT_ATTACHMENTS
+
+#else
+
+#define MAX_PER_STAGE_SAMPLED_IMAGES MAX_PER_SET_SAMPLED_IMAGES
+#define MAX_PER_STAGE_SAMPLERS MAX_PER_SET_SAMPLERS
+#define MAX_PER_STAGE_UNIFORM_BUFFERS MAX_PER_SET_UNIFORM_BUFFERS
+#define MAX_PER_STAGE_STORAGE_BUFFERS MAX_PER_SET_STORAGE_BUFFERS
+#define MAX_PER_STAGE_STORAGE_IMAGES MAX_PER_SET_STORAGE_IMAGES
+#define MAX_PER_STAGE_INPUT_ATTACHMENTS MAX_PER_SET_INPUT_ATTACHMENTS
+
+#endif
+
+#define MAX_PER_STAGE_RESOURCES (                                              \
+   MAX_PER_STAGE_SAMPLED_IMAGES + MAX_PER_STAGE_SAMPLERS +                     \
+   MAX_PER_STAGE_UNIFORM_BUFFERS + MAX_PER_STAGE_STORAGE_BUFFERS +             \
+   MAX_PER_STAGE_STORAGE_IMAGES + MAX_PER_STAGE_INPUT_ATTACHMENTS)
+
+struct nir_shader;
+struct pan_blend_state;
+struct panvk_device;
+
+enum panvk_varying_buf_id {
+   PANVK_VARY_BUF_GENERAL,
+   PANVK_VARY_BUF_POSITION,
+   PANVK_VARY_BUF_PSIZ,
+
+   /* Keep last */
+   PANVK_VARY_BUF_MAX,
+};
+
+#if PAN_ARCH < 9
+enum panvk_desc_table_id {
+   PANVK_DESC_TABLE_USER = 0,
+   PANVK_DESC_TABLE_CS_DYN_SSBOS = MAX_SETS,
+   PANVK_DESC_TABLE_COMPUTE_COUNT = PANVK_DESC_TABLE_CS_DYN_SSBOS + 1,
+   PANVK_DESC_TABLE_VS_DYN_SSBOS = MAX_SETS,
+   PANVK_DESC_TABLE_FS_DYN_SSBOS = MAX_SETS + 1,
+   PANVK_DESC_TABLE_GFX_COUNT = PANVK_DESC_TABLE_FS_DYN_SSBOS + 1,
+};
+#endif
+
+#define PANVK_COLOR_ATTACHMENT(x) (x)
+#define PANVK_ZS_ATTACHMENT       255
+
+struct panvk_input_attachment_info {
+   uint32_t target;
+   uint32_t conversion;
+};
+
+/* One attachment per color, one for depth, one for stencil, and the last one
+ * for the attachment without an InputAttachmentIndex attribute. */
+#define INPUT_ATTACHMENT_MAP_SIZE 11
+
+#define FAU_WORD_SIZE sizeof(uint64_t)
+
+#define aligned_u64 __attribute__((aligned(sizeof(uint64_t)))) uint64_t
+
+/* System values which are common to both graphics and compute.  These are
+ * always at the same offset in both graphics and compute allowing us to
+ * compile the shader without knowing which queue it will be dispatched on.
+ */
+struct panvk_common_sysvals_inner {
+   /* Address of sysval/push constant buffer used for indirect loads */
+   aligned_u64 push_uniforms;
+
+   /* Address of the printf buffer */
+   aligned_u64 printf_buffer_address;
+
+   /* Address of the shader constant data buffer */
+   aligned_u64 constant_data;
+} __attribute__((aligned(FAU_WORD_SIZE)));
+
+struct panvk_common_sysvals {
+   uint32_t _pad[4];
+   struct panvk_common_sysvals_inner common;
+} __attribute__((aligned(FAU_WORD_SIZE)));
+
+static_assert((offsetof(struct panvk_common_sysvals, common) %
+               FAU_WORD_SIZE) == 0,
+              "struct panvk_graphics_sysvals_inner must be 8-byte aligned");
+static_assert((sizeof(struct panvk_common_sysvals_inner) %
+               FAU_WORD_SIZE) == 0,
+              "struct panvk_graphics_sysvals_inner must be 8-byte aligned");
+
+#define SYSVALS_COMMON_START \
+   (offsetof(struct panvk_common_sysvals, common) / FAU_WORD_SIZE)
+
+#define SYSVALS_COMMON_COUNT \
+   (sizeof(struct panvk_common_sysvals_inner) / FAU_WORD_SIZE)
+
+#define SYSVALS_COMMON_END (SYSVALS_COMMON_START + SYSVALS_COMMON_COUNT)
+
+struct panvk_graphics_sysvals {
+   /* Blend constants MUST come first because their position cannot depend on
+    * the FAU packing of the fragment shader.
+    */
+   struct {
+      float constants[4];
+   } blend;
+
+   /* This must be at the same offset for both compute and graphics */
+   struct panvk_common_sysvals_inner common;
+
+   struct {
+      struct {
+         float x, y, z;
+      } scale, offset;
+   } viewport;
+
+   struct {
+#if PAN_ARCH < 9
+      int32_t raw_vertex_offset;
+#endif
+      int32_t first_vertex;
+      int32_t base_instance;
+      uint32_t noperspective_varyings;
+   } vs;
+
+#if PAN_ARCH >= 10
+   /* Geometry and tessellation shaders, run by src/poly (csf/panvk_poly_draw.h) */
+   struct {
+      aligned_u64 vertex_params;   /* struct poly_vertex_params */
+      aligned_u64 geometry_params; /* struct poly_geometry_params */
+      aligned_u64 tess_params;     /* struct poly_tess_params */
+      uint32_t rasterization_stream;
+      /* 0, 1 or 2. 1 only for triangle fans. */
+      uint32_t provoking_vertex;
+      /* gl_DrawID: the vertex shader does not come from a draw. */
+      uint32_t draw_id;
+      uint32_t pad;
+   } poly;
+#endif
+
+#if PAN_ARCH == 9
+   /* Geometry shader emulation on v9: where the vertex shader run as compute writes its records,
+    * and where the rasterization pass reads the geometry shader's output vertices from. */
+   struct {
+      aligned_u64 pos;
+      aligned_u64 general;
+      uint32_t instance_stride;
+      uint32_t pad;
+   } gs_io;
+#endif
+
+   struct {
+      aligned_u64 blend_descs[MAX_RTS];
+#if PAN_ARCH < 9
+      /* PANVK_GS_MAX_VIEWPORTS x {min x, min y, max x, max y} in pixels, max exclusive: the
+       * scissor of each viewport a geometry shader can name. 0 when none does. */
+      aligned_u64 viewport_rects;
+#endif
+   } fs;
+
+   struct panvk_input_attachment_info iam[INPUT_ATTACHMENT_MAP_SIZE];
+
+#if PAN_ARCH < 9
+   /* gl_Layer on Bifrost is a bit of hack. We have to issue one draw per
+    * layer, and filter primitives at the VS level.
+    */
+   int32_t layer_id;
+
+   struct {
+      aligned_u64 sets[PANVK_DESC_TABLE_GFX_COUNT];
+   } desc;
+#endif
+} __attribute__((aligned(FAU_WORD_SIZE)));
+
+static_assert(offsetof(struct panvk_graphics_sysvals, blend) == 0,
+              "panvk_graphics_sysvals::blend must be at the start");
+static_assert(offsetof(struct panvk_graphics_sysvals, common) ==
+                 offsetof(struct panvk_common_sysvals, common),
+              "Common sysvals must be at the same offset everywhere");
+static_assert((sizeof(struct panvk_graphics_sysvals) % FAU_WORD_SIZE) == 0,
+              "struct panvk_graphics_sysvals must be 8-byte aligned");
+#if PAN_ARCH < 9
+static_assert((offsetof(struct panvk_graphics_sysvals, desc) % FAU_WORD_SIZE) ==
+                 0,
+              "panvk_graphics_sysvals::desc must be 8-byte aligned");
+#endif
+
+struct panvk_compute_sysvals {
+   struct {
+      uint32_t x, y, z;
+   } base;
+
+   uint32_t _pad;
+
+   /* This must be at the same offset for both compute and graphics */
+   struct panvk_common_sysvals_inner common;
+
+   struct {
+      uint32_t x, y, z;
+   } num_work_groups;
+   struct {
+      uint32_t x, y, z;
+   } local_group_size;
+
+#if PAN_ARCH == 15
+   /* Keep a separate FAU so base.z alone never requests tiling state. */
+   uint32_t g2_tile_mask __attribute__((aligned(FAU_WORD_SIZE)));
+#endif
+
+#if PAN_ARCH < 9
+   struct {
+      aligned_u64 sets[PANVK_DESC_TABLE_COMPUTE_COUNT];
+   } desc;
+#endif
+
+#if PAN_ARCH < 10
+   /* Geometry shader emulation: a lowered geometry shader runs as compute and reads its buffer
+    * addresses from here. Layout must match struct panvk_gs_push, which is what
+    * panvk_nir_lower_gs.c addresses with offsetof(). */
+   struct panvk_gs_push gs;
+#endif
+} __attribute__((aligned(FAU_WORD_SIZE)));
+
+#if PAN_ARCH < 10
+static_assert((offsetof(struct panvk_compute_sysvals, gs) % FAU_WORD_SIZE) == 0,
+              "panvk_compute_sysvals::gs must be 8-byte aligned");
+#endif
+
+static_assert(offsetof(struct panvk_compute_sysvals, common) ==
+                 offsetof(struct panvk_common_sysvals, common),
+              "Common sysvals must be at the same offset everywhere");
+static_assert((sizeof(struct panvk_compute_sysvals) % FAU_WORD_SIZE) == 0,
+              "struct panvk_compute_sysvals must be 8-byte aligned");
+#if PAN_ARCH < 9
+static_assert((offsetof(struct panvk_compute_sysvals, desc) % FAU_WORD_SIZE) ==
+                 0,
+              "panvk_compute_sysvals::desc must be 8-byte aligned");
+#endif
+
+/* This is not the final offset in the push constant buffer (AKA FAU), but
+ * just a magic offset we use before packing push constants so we can easily
+ * identify the type of push constant (driver sysvals vs user push constants).
+ */
+#define SYSVALS_PUSH_CONST_BASE MAX_PUSH_CONSTANTS_SIZE
+
+#define common_sysval_size(__name)                                             \
+   sizeof(((struct panvk_common_sysvals *)NULL)->common.__name)
+
+#define graphics_sysval_size(__name)                                           \
+   sizeof(((struct panvk_graphics_sysvals *)NULL)->__name)
+
+#define compute_sysval_size(__name)                                            \
+   sizeof(((struct panvk_compute_sysvals *)NULL)->__name)
+
+#define sysval_size(__ptype, __name) __ptype##_sysval_size(__name)
+
+#define common_sysval_offset(__name)                                           \
+   offsetof(struct panvk_common_sysvals, common.__name)
+
+#define graphics_sysval_offset(__name)                                         \
+   offsetof(struct panvk_graphics_sysvals, __name)
+
+#define compute_sysval_offset(__name)                                          \
+   offsetof(struct panvk_compute_sysvals, __name)
+
+#define sysval_offset(__ptype, __name) __ptype##_sysval_offset(__name)
+
+#define sysval_entry_size(__ptype, __name)                                     \
+   sizeof(((struct panvk_##__ptype##_sysvals *)NULL)->__name[0])
+
+#define sysval_entry_offset(__ptype, __name, __idx)                            \
+   (sysval_offset(__ptype, __name) +                                           \
+    (sysval_entry_size(__ptype, __name) * __idx))
+
+#define sysval_fau_start(__ptype, __name)                                      \
+   (sysval_offset(__ptype, __name) / FAU_WORD_SIZE)
+
+#define sysval_fau_end(__ptype, __name)                                        \
+   ((sysval_offset(__ptype, __name) + sysval_size(__ptype, __name) - 1) /      \
+    FAU_WORD_SIZE)
+
+#define sysval_fau_entry_start(__ptype, __name, __idx)                         \
+   (sysval_entry_offset(__ptype, __name, __idx) / FAU_WORD_SIZE)
+
+#define sysval_fau_entry_end(__ptype, __name, __idx)                           \
+   ((sysval_entry_offset(__ptype, __name, __idx + 1) - 1) / FAU_WORD_SIZE)
+
+#define shader_remapped_fau_offset(__shader, __kind, __offset)                 \
+   ((FAU_WORD_SIZE * BITSET_PREFIX_SUM((__shader)->fau.used_##__kind,          \
+                                       (__offset) / FAU_WORD_SIZE)) +          \
+    ((__offset) % FAU_WORD_SIZE))
+
+#define shader_remapped_sysval_offset(__shader, __offset)                      \
+   shader_remapped_fau_offset(__shader, sysvals, __offset)
+
+#define shader_remapped_push_const_offset(__shader, __offset)                  \
+   (((__shader)->fau.sysval_count * FAU_WORD_SIZE) +                     \
+    shader_remapped_fau_offset(__shader, push_consts, __offset))
+
+#define shader_use_sysval(__shader, __ptype, __name)                           \
+   BITSET_SET_RANGE((__shader)->fau.used_sysvals,                              \
+                    sysval_fau_start(__ptype, __name),                         \
+                    sysval_fau_end(__ptype, __name))
+
+#define shader_uses_sysval(__shader, __ptype, __name)                          \
+   BITSET_TEST_RANGE((__shader)->fau.used_sysvals,                             \
+                     sysval_fau_start(__ptype, __name),                        \
+                     sysval_fau_end(__ptype, __name))
+
+#define shader_uses_sysval_entry(__shader, __ptype, __name, __idx)             \
+   BITSET_TEST_RANGE((__shader)->fau.used_sysvals,                             \
+                     sysval_fau_entry_start(__ptype, __name, __idx),           \
+                     sysval_fau_entry_end(__ptype, __name, __idx))
+
+#define shader_use_sysval_range(__shader, __base, __range)                     \
+   BITSET_SET_RANGE((__shader)->fau.used_sysvals, (__base) / FAU_WORD_SIZE,    \
+                    ((__base) + (__range) - 1) / FAU_WORD_SIZE)
+
+#define shader_use_push_const_range(__shader, __base, __range)                 \
+   BITSET_SET_RANGE((__shader)->fau.used_push_consts,                          \
+                    (__base) / FAU_WORD_SIZE,                                  \
+                    ((__base) + (__range) - 1) / FAU_WORD_SIZE)
+
+#define load_sysval(__b, __ptype, __bitsz, __name)                             \
+   nir_load_push_constant(                                                     \
+      __b, sysval_size(__ptype, __name) / ((__bitsz) / 8), __bitsz,            \
+      nir_imm_int(__b, sysval_offset(__ptype, __name)),                        \
+      .base = SYSVALS_PUSH_CONST_BASE)
+
+#define load_sysval_entry(__b, __ptype, __bitsz, __name, __dyn_idx)            \
+   nir_load_push_constant(                                                     \
+      __b, sysval_entry_size(__ptype, __name) / ((__bitsz) / 8), __bitsz,      \
+      nir_imul_imm(__b, __dyn_idx, sysval_entry_size(__ptype, __name)),        \
+      .base = SYSVALS_PUSH_CONST_BASE + sysval_offset(__ptype, __name),        \
+      .range = sysval_size(__ptype, __name))
+
+#if PAN_ARCH < 9
+enum panvk_bifrost_desc_table_type {
+   PANVK_BIFROST_DESC_TABLE_INVALID = -1,
+
+   /* UBO is encoded on 8 bytes */
+   PANVK_BIFROST_DESC_TABLE_UBO = 0,
+
+   /* Images are using a <3DAttributeBuffer,Attribute> pair, each
+    * of them being stored in a separate table. */
+   PANVK_BIFROST_DESC_TABLE_IMG,
+
+   /* Texture and sampler are encoded on 32 bytes */
+   PANVK_BIFROST_DESC_TABLE_TEXTURE,
+   PANVK_BIFROST_DESC_TABLE_SAMPLER,
+
+   PANVK_BIFROST_DESC_TABLE_COUNT,
+};
+#endif
+
+#define COPY_DESC_HANDLE(table, idx)           ((table << 28) | (idx))
+#define COPY_DESC_HANDLE_EXTRACT_INDEX(handle) ((handle) & BITFIELD_MASK(28))
+#define COPY_DESC_HANDLE_EXTRACT_TABLE(handle) ((handle) >> 28)
+
+#define MAX_COMPUTE_SYSVAL_FAUS                                                \
+   (sizeof(struct panvk_compute_sysvals) / FAU_WORD_SIZE)
+#define MAX_GFX_SYSVAL_FAUS                                                    \
+   (sizeof(struct panvk_graphics_sysvals) / FAU_WORD_SIZE)
+#define MAX_SYSVAL_FAUS     MAX2(MAX_COMPUTE_SYSVAL_FAUS, MAX_GFX_SYSVAL_FAUS)
+#define MAX_PUSH_CONST_FAUS (MAX_PUSH_CONSTANTS_SIZE / FAU_WORD_SIZE)
+
+/* PAN_G2_BDA_PUSH: a run of 32-bit words read through a 64-bit user push
+ * constant pointer at a constant offset, copied by the command stream into
+ * the FAU buffer before the draw. PAN_G2_UBO_PUSH: the same for words of a
+ * uniform buffer, whose address comes from the bound descriptor. */
+#define PANVK_G2_MAX_PROMO_RUNS 96
+enum panvk_g2_promo_src {
+   PANVK_G2_PROMO_PUSH_PTR, /* ptr_word: user push constant offset of the pointer / 8 */
+   PANVK_G2_PROMO_DYN_UBO,  /* ptr_word: set, src_index: dynamic buffer index in the set */
+   PANVK_G2_PROMO_SET_UBO,  /* ptr_word: set, src_index: descriptor index in the set */
+   /* One word the CPU writes when the draw is recorded: the size of that buffer. */
+   PANVK_G2_PROMO_DYN_SIZE,
+   PANVK_G2_PROMO_SET_SIZE,
+};
+struct panvk_g2_promo_run {
+   uint8_t ptr_word;
+   uint8_t nwords;     /* 1..16 */
+   uint8_t fau_word;   /* destination, in 32-bit FAU words */
+   uint8_t src;        /* enum panvk_g2_promo_src */
+   uint32_t src_off;   /* bytes from the pointer / the start of the bound range */
+   uint32_t src_index;
+};
+
+struct panvk_g2_indexed_ubo {
+   struct panvk_g2_promo_run buffer;
+   uint32_t stride;
+   uint32_t index_word;
+};
+
+struct panvk_shader_fau_info {
+   BITSET_DECLARE(used_sysvals, MAX_SYSVAL_FAUS);
+   BITSET_DECLARE(used_push_consts, MAX_PUSH_CONST_FAUS);
+   uint32_t sysval_count;
+   uint32_t total_count;
+   uint32_t promo_count;
+   struct panvk_g2_promo_run promo[PANVK_G2_MAX_PROMO_RUNS];
+   struct panvk_g2_indexed_ubo indexed;
+   struct pan_g2_pilot pilot;
+   /* PAN_G2_TEX_SIZE_FAU: words the CPU fills from the bound sets' host descriptors. */
+   struct pan_g2_texsz texsz;
+   /* PANVK_G2_ZS_GUARD: see pan_nir_g2_discard_guard(); valid only when the word is a
+    * CPU-filled FAU word or a promoted constant (zs_guard_src, enum panvk_g2_guard_src). */
+   struct pan_g2_discard_guard zs_guard;
+   uint8_t zs_guard_src;
+   uint8_t zs_guard_run;
+   /* PAN_G2_PREAMBLE: a second shader in the binary, which fills in FAU words of the first one
+    * before each dispatch. See pan_nir_g2_preamble(). */
+   struct {
+      uint32_t offset;     /* bytes from the start of the binary, 0: there is none */
+      uint32_t gain;       /* instructions the shader is shorter for it */
+      uint32_t addr_word;  /* FAU word (and the next) that holds the address of the FAU buffer */
+      uint32_t work_regs;
+      uint64_t preload;
+   } preamble;
+};
+
+enum panvk_g2_guard_src {
+   PANVK_G2_GUARD_NONE,
+   PANVK_G2_GUARD_CPU,      /* sysval or user push constant, known when recorded */
+   PANVK_G2_GUARD_PROMOTED, /* in promo[zs_guard_run]; the draw reads it from the FAU buffer */
+};
+
+/* PANVK_G2_VT_TRACK: the buffers a shader reaches through descriptors. index is the descriptor
+ * index in the set, or the dynamic buffer index when dyn is set. Nothing is known while valid is
+ * not set. unknown_r / unknown_w: it also reads / writes memory some other way. Writes through
+ * device addresses are unknown ones. */
+#define PANVK_G2_MEM_USES 24
+struct panvk_g2_mem_use {
+   uint8_t set;
+   uint8_t dyn : 1, write : 1;
+   uint16_t index;
+   uint16_t count;
+};
+/* The textures of a vertex, fragment or compute shader are listed one descriptor each; img_unknown:
+ * there are others. Materials of games have more than a dozen. */
+#define PANVK_G2_MEM_IMAGES 32
+/* Storage images, compute shaders only. */
+#define PANVK_G2_MEM_SIMAGES 16
+struct panvk_g2_mem_info {
+   uint8_t valid, unknown_r, unknown_w;
+   /* It reads through device addresses. Those only reach buffers (panvk_device::g2_bufs[1]). */
+   uint8_t global_r;
+   uint8_t count;
+   struct panvk_g2_mem_use use[PANVK_G2_MEM_USES];
+   uint8_t img_unknown, img_count;
+   struct {
+      uint16_t set;
+      uint16_t index;
+   } img[PANVK_G2_MEM_IMAGES];
+   /* The storage images of a compute shader. unknown_r and unknown_w say nothing about those listed
+    * here; one that cannot be is unknown memory. */
+   uint8_t simg_count;
+   struct {
+      uint8_t set, write;
+      uint16_t index;
+   } simg[PANVK_G2_MEM_SIMAGES];
+};
+
+struct panvk_shader_desc_info {
+   uint32_t used_set_mask;
+
+#if PAN_ARCH < 9
+   struct {
+      uint32_t map[MAX_DYNAMIC_UNIFORM_BUFFERS];
+      uint32_t count;
+   } dyn_ubos;
+   struct {
+      uint32_t map[MAX_DYNAMIC_STORAGE_BUFFERS];
+      uint32_t count;
+   } dyn_ssbos;
+   struct {
+      struct panvk_priv_mem map;
+      uint32_t count[PANVK_BIFROST_DESC_TABLE_COUNT];
+   } others;
+#else
+   struct {
+      uint32_t map[MAX_DYNAMIC_BUFFERS];
+      uint32_t count;
+   } dyn_bufs;
+   uint32_t fs_varying_attr_desc_count;
+   /* PAN_G2_TEX_SIZE_FAU: sets whose descriptors can be read from host memory when a draw is
+    * recorded (layout known, no update-after-bind or update-unused-while-pending binding, not
+    * a push-descriptor or descriptor-buffer set), and their descriptor counts. */
+   uint32_t g2_host_sets;
+   uint32_t g2_indexable_sets;
+   /* Sets without a partially bound binding: every descriptor a shader names is valid. */
+   uint32_t g2_bound_sets;
+   uint32_t g2_host_desc_count[MAX_SETS];
+   struct panvk_g2_mem_info g2_mem;
+   bool g2_no_buffer_writes;
+   /* PAN_G2_UBO_PUSH: index of the first dynamic buffer in the driver table. */
+   uint32_t g2_dyn_bufs_start;
+#endif
+};
+
+struct panvk_shader_variant {
+   struct pan_shader_info info;
+
+   union {
+      struct {
+         struct pan_compute_dim local_size;
+      } cs;
+
+      struct {
+         struct pan_earlyzs_lut earlyzs_lut;
+         /* PANVK_G2_ZS_GUARD: the same analysis as if the shader could not discard */
+         struct pan_earlyzs_lut earlyzs_lut_nd;
+         uint32_t input_attachment_read;
+         uint32_t tile_image_color_read;
+         bool tile_image_z_read;
+         bool tile_image_s_read;
+      } fs;
+   };
+
+   /* Geometry shaders are compiled as compute (see panvk_nir_lower_gs.c), so this sits outside
+    * the stage union: the variant needs cs.local_size as well. The draw path reads it to size the
+    * output buffers and the dispatch. */
+   struct {
+      uint32_t input_verts_per_prim;
+      uint32_t output_verts_per_prim;
+      uint32_t max_output_verts;
+      uint32_t max_output_prims;
+      uint32_t invocations;
+      uint64_t outputs_written;
+      enum mesa_prim output_prim;
+      /* Transform feedback, see panvk_gs_xfb_table(): the staging record size in dwords (0 =
+       * captures nothing), each xfb buffer's stride in bytes (0 = not captured to), and where
+       * every record dword goes. */
+      uint32_t xfb_dwords;
+      uint32_t xfb_strides[4];
+      uint32_t xfb_table[PANVK_XFB_MAX_RECORD_DWORDS];
+      /* geometryStreams: the streams the shader emits on, and the stream each xfb buffer
+       * captures. */
+      uint8_t stream_mask;
+      uint8_t xfb_buffer_stream[4];
+      /* v10+: one of the stages src/poly makes out of a vertex or a geometry shader. The draw
+       * path that runs them does not fill what the promotion passes ask the command stream or
+       * the CPU for, so those leave such a variant alone. */
+      bool poly;
+      /* Vertex shader variants: compiled to feed the emulation, so gl_Position is clip space
+       * (pan_compile_inputs::vs_keep_clip_space) and must be stored unsnapped. */
+      bool vs_clip_space;
+      /* Vertex shader variants: how many clip and cull distances it writes, in that order in
+       * VARYING_SLOT_CLIP_DIST0/1 (see panvk_nir_lower_cull_vs). The fragment shader linked
+       * against it tests exactly these. */
+      uint8_t vs_clip_count;
+      uint8_t vs_cull_count;
+      /* Geometry shaders: writes gl_ViewportIndex (see panvk_nir_lower_viewport_scissor_fs). */
+      bool writes_viewport;
+      /* Tess control and tess eval shaders: the execution modes, which either stage may carry
+       * (enum tess_primitive_mode, enum gl_tess_spacing). The draw merges the two. */
+      uint8_t tess_prim;
+      uint8_t tess_spacing;
+      bool tess_ccw;
+      bool tess_point_mode;
+      /* Tess control shaders: the output patch and the layout of their output record (src/poly,
+       * struct poly_tess_params). */
+      uint32_t tcs_vertices_out;
+      uint32_t tcs_nr_patch_outputs;
+      uint32_t tcs_output_stride;
+      uint64_t tcs_per_vertex_outputs;
+#if PAN_ARCH == 9
+      /* v9: the record layout between the emulation stages, one 16-byte slot per generic
+       * location. On a vertex shader compiled for a geometry shader: what it writes per vertex
+       * (vs_for_gs). On a geometry shader: its output vertices, which the rasterization
+       * variant reads. PANVK_GS_SLOT_UNUSED for a location that is not there. */
+      bool vs_for_gs;
+      uint32_t rec_offsets[64];
+      uint32_t rec_stride;
+#endif
+   } gs;
+
+   struct panvk_shader_fau_info fau;
+
+   const void *bin_ptr;
+   uint32_t bin_size;
+   bool own_bin;
+   /* PANVK_G2_FS_PROFILE: slot of the binary at g2_prof_bin, 0 until its first draw. */
+   uint32_t g2_prof_slot;
+   const void *g2_prof_bin;
+   /* PANVK_G2_SKIP_FS_HASH: whether the binary at g2_skip_bin matches. */
+   const void *g2_skip_bin;
+   bool g2_skip;
+   /* PANVK_G2_ZS_NODISCARD_HASH: whether the binary at g2_nd_bin matches, and the last
+    * early-ZS state logged for it. */
+   const void *g2_nd_bin;
+   bool g2_nd;
+   uint32_t g2_nd_logged;
+   /* PANVK_G2_ZS_LOG: hash of the binary at g2_log_bin */
+   const void *g2_log_bin;
+   uint32_t g2_log_hash;
+
+#if PAN_ARCH < 9
+   const void *data_ptr;
+   uint32_t data_size;
+   struct panvk_priv_mem data_mem;
+#endif
+
+   struct panvk_priv_mem code_mem;
+
+#if PAN_ARCH < 9
+   struct panvk_priv_mem rsd;
+#else
+   union {
+      struct panvk_priv_mem spd;
+      struct {
+#if PAN_ARCH < 12
+         struct panvk_priv_mem pos_points;
+         struct panvk_priv_mem pos_triangles;
+         struct panvk_priv_mem var;
+#else
+         struct panvk_priv_mem all_points;
+         struct panvk_priv_mem all_triangles;
+#endif
+      } spds;
+   };
+#endif
+#if PAN_ARCH == 15
+   struct panvk_priv_mem g2_preamble_spd;
+   bool g2_want_preamble;
+#endif
+
+   const char *nir_str;
+   const char *asm_str;
+};
+
+#if PAN_ARCH == 15
+enum panvk_cs_variant {
+   PANVK_CS_VARIANT_MAIN,
+
+   /* PAN_G2_PREAMBLE: the same without what depends on the dispatch alone, for large dispatches.
+    * Not there when that is not worth it. */
+   PANVK_CS_VARIANT_PREAMBLE,
+
+   PANVK_CS_VARIANTS,
+};
+#endif
+
+enum panvk_vs_variant {
+   /* Hardware vertex shader, when next stage is fragment */
+   PANVK_VS_VARIANT_HW,
+
+#if PAN_ARCH >= 10
+   /* Compute shader that stores its outputs for a tess control or a geometry shader (src/poly) */
+   PANVK_VS_VARIANT_SW,
+
+   /* Compute shader that writes its transform feedback, when no such stage follows */
+   PANVK_VS_VARIANT_XFB,
+#endif
+
+   PANVK_VS_VARIANTS,
+};
+
+#if PAN_ARCH >= 10
+enum panvk_tes_variant {
+   /* Vertex shader that takes its vertices from the tessellator */
+   PANVK_TES_VARIANT_HW,
+
+   /* The same as a compute shader that stores its outputs for a geometry shader */
+   PANVK_TES_VARIANT_SW,
+
+   /* Compute shader that writes its transform feedback, when no geometry shader follows */
+   PANVK_TES_VARIANT_XFB,
+
+   PANVK_TES_VARIANTS,
+};
+
+enum panvk_gs_variant {
+   /* Vertex shader that hands the output vertices to the tiler */
+   PANVK_GS_VARIANT_RAST,
+
+   /* Main compute shader */
+   PANVK_GS_VARIANT_MAIN,
+
+   /* Compute shaders of transform feedback: one counts the primitives of every invocation, when
+    * that is not known beforehand, and one writes them. */
+   PANVK_GS_VARIANT_COUNT,
+   PANVK_GS_VARIANT_XFB,
+
+   PANVK_GS_VARIANTS,
+};
+#endif
+
+struct panvk_shader {
+   struct vk_shader vk;
+
+   struct panvk_shader_desc_info desc_info;
+
+#if PAN_ARCH >= 10
+   struct poly_gs_info gs_info;
+   /* For panvk_shader_xfb_variant() */
+   struct poly_xfb_key xfb;
+#endif
+
+   /* How many of the stage's variants were allocated: the ones past it are not there. */
+   uint32_t num_variants;
+   struct panvk_shader_variant variants[];
+};
+
+/* The most a shader of this stage can have. */
+static inline unsigned
+panvk_shader_num_variants(mesa_shader_stage stage)
+{
+   if (stage == MESA_SHADER_VERTEX)
+      return PANVK_VS_VARIANTS;
+
+#if PAN_ARCH == 15
+   if (stage == MESA_SHADER_COMPUTE)
+      return PANVK_CS_VARIANTS;
+#endif
+
+#if PAN_ARCH >= 10
+   if (stage == MESA_SHADER_TESS_EVAL)
+      return PANVK_TES_VARIANTS;
+   if (stage == MESA_SHADER_GEOMETRY)
+      return PANVK_GS_VARIANTS;
+#endif
+
+#if PAN_ARCH == 9
+   /* v9: the lowered geometry shader (compute) and the vertex shader that rasterizes its
+    * output (panvk_shader_gs_rast_variant). */
+   if (stage == MESA_SHADER_GEOMETRY)
+      return 2;
+#endif
+
+   return 1;
+}
+
+static const char *panvk_vs_shader_variant_name[] = {
+   [PANVK_VS_VARIANT_HW] = NULL,
+#if PAN_ARCH >= 10
+   [PANVK_VS_VARIANT_SW] = "Software",
+   [PANVK_VS_VARIANT_XFB] = "Transform feedback",
+#endif
+};
+
+#if PAN_ARCH >= 10
+static const char *panvk_tes_variant_name[] = {
+   [PANVK_TES_VARIANT_HW] = NULL,
+   [PANVK_TES_VARIANT_SW] = "Software",
+   [PANVK_TES_VARIANT_XFB] = "Transform feedback",
+};
+
+static const char *panvk_gs_variant_name[] = {
+   [PANVK_GS_VARIANT_RAST] = "Rasterization",
+   [PANVK_GS_VARIANT_MAIN] = "Main",
+   [PANVK_GS_VARIANT_COUNT] = "Count",
+   [PANVK_GS_VARIANT_XFB] = "Transform feedback",
+};
+#endif
+
+static const char *
+panvk_shader_variant_name(const struct panvk_shader *shader,
+                          struct panvk_shader_variant *variant)
+{
+   unsigned i = variant - shader->variants;
+   assert(i < shader->num_variants);
+
+   if (shader->vk.stage == MESA_SHADER_VERTEX) {
+      assert(i < ARRAY_SIZE(panvk_vs_shader_variant_name));
+      return panvk_vs_shader_variant_name[i];
+   }
+
+#if PAN_ARCH >= 10
+   if (shader->vk.stage == MESA_SHADER_TESS_EVAL)
+      return panvk_tes_variant_name[i];
+   if (shader->vk.stage == MESA_SHADER_GEOMETRY)
+      return panvk_gs_variant_name[i];
+#endif
+#if PAN_ARCH == 15
+   if (shader->vk.stage == MESA_SHADER_COMPUTE && i == PANVK_CS_VARIANT_PREAMBLE)
+      return "Preamble";
+#endif
+
+   return NULL;
+}
+
+static const struct panvk_shader_variant *
+panvk_shader_only_variant(const struct panvk_shader *shader)
+{
+   if (!shader)
+      return NULL;
+
+   assert(shader->num_variants == 1 || shader->vk.stage == MESA_SHADER_COMPUTE ||
+          shader->vk.stage == MESA_SHADER_GEOMETRY);
+   return &shader->variants[0];
+}
+
+#if PAN_ARCH == 9
+static inline const struct panvk_shader_variant *
+panvk_shader_gs_rast_variant(const struct panvk_shader *shader)
+{
+   return shader ? &shader->variants[1] : NULL;
+}
+#endif
+
+/* The variant the tiler runs: of a vertex shader, or of a tess eval or geometry shader (theirs
+ * comes first as well). */
+static const struct panvk_shader_variant *
+panvk_shader_hw_variant(const struct panvk_shader *shader)
+{
+   if (!shader)
+      return NULL;
+
+   return &shader->variants[0];
+}
+
+#if PAN_ARCH >= 10
+static_assert(PANVK_VS_VARIANT_HW == 0 && PANVK_TES_VARIANT_HW == 0 && PANVK_GS_VARIANT_RAST == 0,
+              "panvk_shader_hw_variant() returns the first variant");
+static_assert((unsigned)PANVK_VS_VARIANT_SW == (unsigned)PANVK_TES_VARIANT_SW,
+              "panvk_shader_sw_variant() is for both");
+
+static_assert((unsigned)PANVK_VS_VARIANT_XFB == (unsigned)PANVK_TES_VARIANT_XFB,
+              "panvk_shader_xfb_variant() is for both");
+
+/* A variant, or NULL when the shader was compiled without it. */
+static inline const struct panvk_shader_variant *
+panvk_shader_opt_variant(const struct panvk_shader *shader, unsigned variant)
+{
+   return shader && shader->num_variants > variant &&
+                panvk_priv_mem_check_alloc(shader->variants[variant].spd)
+             ? &shader->variants[variant] : NULL;
+}
+
+/* The variant of a vertex or tess eval shader that stores its outputs. NULL when no stage follows
+ * in its pipeline that reads them. */
+static inline const struct panvk_shader_variant *
+panvk_shader_sw_variant(const struct panvk_shader *shader)
+{
+   return panvk_shader_opt_variant(shader, PANVK_VS_VARIANT_SW);
+}
+
+/* The variant of the last stage before the rasterizer that captures its outputs. NULL when there
+ * are none to capture. */
+static inline const struct panvk_shader_variant *
+panvk_shader_xfb_variant(const struct panvk_shader *shader)
+{
+   return panvk_shader_opt_variant(shader, shader && shader->vk.stage == MESA_SHADER_GEOMETRY
+                                              ? (unsigned)PANVK_GS_VARIANT_XFB
+                                              : (unsigned)PANVK_VS_VARIANT_XFB);
+}
+#endif
+
+static inline uint64_t
+panvk_shader_variant_get_dev_addr(const struct panvk_shader_variant *shader)
+{
+   return shader != NULL ? panvk_priv_mem_dev_addr(shader->code_mem) : 0;
+}
+
+#define panvk_shader_foreach_variant(__shader, __var)                          \
+   for (struct panvk_shader_variant *__var =                                   \
+           (__shader) ? (__shader)->variants : NULL;                           \
+        (__shader) && __var < (__shader)->variants + (__shader)->num_variants; \
+        ++__var)
+
+#define panvk_shader_foreach_variant_const(__shader, __var)                    \
+   for (const struct panvk_shader_variant *__var =                             \
+           (__shader) ? (__shader)->variants : NULL;                           \
+        (__shader) && __var < (__shader)->variants + (__shader)->num_variants; \
+        ++__var)
+
+
+#if PAN_ARCH < 9
+struct panvk_shader_link {
+   struct {
+      struct panvk_priv_mem attribs;
+   } vs, fs;
+   unsigned buf_strides[PANVK_VARY_BUF_MAX];
+
+   /* Byte offset of each varying slot inside the generic buffer, PANVK_GS_SLOT_UNUSED for a slot
+    * nothing downstream reads. link_shaders() works these out anyway; the geometry shader
+    * emulation needs them at draw time to build the slot -> offset table its lowered shader
+    * reads, since a geometry shader is compiled before it is linked. */
+   uint32_t buf_offsets[VARYING_SLOT_MAX];
+
+   /* With a geometry shader: buf_offsets is the vertex shader's side (every generic slot it
+    * writes, since the geometry shader may read any of them), and the fragment shader reads the
+    * emulation's own generic buffer, laid out here: one 16-byte slot per location the geometry
+    * shader writes and the fragment shader reads. */
+   uint32_t gs_out_offsets[VARYING_SLOT_MAX];
+   uint32_t gs_out_stride;
+};
+
+VkResult panvk_per_arch(link_shaders)(struct panvk_pool *desc_pool,
+                                      const struct panvk_shader_variant *vs,
+                                      const struct panvk_shader_variant *gs,
+                                      const struct panvk_shader_variant *fs,
+                                      struct panvk_shader_link *link);
+
+static inline void
+panvk_shader_link_cleanup(struct panvk_shader_link *link)
+{
+   panvk_pool_free_mem(&link->vs.attribs);
+   panvk_pool_free_mem(&link->fs.attribs);
+}
+#endif
+
+bool panvk_per_arch(nir_lower_input_attachment_loads)(
+   nir_shader *nir,
+   const struct vk_graphics_pipeline_state *state,
+   uint32_t *input_attachment_read_out);
+
+void panvk_per_arch(nir_lower_descriptors)(
+   nir_shader *nir, struct panvk_device *dev,
+   const struct vk_pipeline_robustness_state *rs, uint32_t set_layout_count,
+   struct vk_descriptor_set_layout *const *set_layouts,
+   const struct vk_graphics_pipeline_state *state,
+   struct panvk_shader_desc_info *desc_info);
+
+/* This a stripped-down version of panvk_shader for internal shaders that
+ * are managed by vk_meta (blend and preload shaders). Those don't need the
+ * complexity inherent to user provided shaders as they're not exposed. */
+struct panvk_internal_shader {
+   struct vk_shader vk;
+   struct pan_shader_info info;
+   struct panvk_priv_mem code_mem;
+
+#if PAN_ARCH < 9
+   struct panvk_priv_mem rsd;
+#else
+   struct panvk_priv_mem spd;
+#endif
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_internal_shader, vk.base, VkShaderEXT,
+                               VK_OBJECT_TYPE_SHADER_EXT)
+
+void panvk_per_arch(compiler_lock)(void);
+void panvk_per_arch(compiler_unlock)(void);
+
+VkResult panvk_per_arch(create_internal_shader)(
+   struct panvk_device *dev, nir_shader *nir,
+   struct pan_compile_inputs *compiler_inputs,
+   struct panvk_internal_shader **shader_out);
+
+VkResult panvk_per_arch(create_shader_from_binary)(
+   struct panvk_device *dev, const struct pan_shader_info *info,
+   struct pan_compute_dim local_size, const void *bin_ptr, size_t bin_size,
+   struct panvk_shader **shader_out);
+
+VkResult panvk_per_arch(create_shader)(
+   struct panvk_device *dev, nir_shader *nir, struct panvk_shader **shader_out);
+
+#if PAN_ARCH < 9
+struct panvk_shader *panvk_per_arch(polygon_mode_gs)(struct panvk_device *dev, bool points);
+#endif
+
+#endif

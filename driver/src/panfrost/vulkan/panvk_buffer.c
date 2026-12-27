@@ -1,0 +1,376 @@
+/*
+ * Copyright © 2021 Collabora Ltd.
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "panvk_buffer.h"
+#include "panvk_device.h"
+#include "panvk_device_memory.h"
+#include "panvk_entrypoints.h"
+#include "panvk_g2_trace.h"
+
+#include "pan_props.h"
+
+#include "vk_log.h"
+#include "util/log.h"
+#include "util/u_atomic.h"
+
+void
+panvk_g2_bufs_init(struct panvk_g2_buf_list *l)
+{
+   simple_mtx_init(&l->lock, mtx_plain);
+   l->gen = 1;
+}
+
+void
+panvk_g2_bufs_finish(struct panvk_g2_buf_list *l)
+{
+   free(l->r);
+   simple_mtx_destroy(&l->lock);
+}
+
+/* The first entry that starts at lo or later. */
+static uint32_t
+g2_bufs_find(const struct panvk_g2_buf_list *l, uint64_t lo)
+{
+   uint32_t a = 0, b = l->count;
+
+   while (a < b) {
+      const uint32_t m = (a + b) / 2;
+
+      if (l->r[m].lo < lo)
+         a = m + 1;
+      else
+         b = m;
+   }
+   return a;
+}
+
+static void
+g2_bufs_changed(struct panvk_g2_buf_list *l, uint32_t from)
+{
+   for (uint32_t k = from; k < l->count; k++)
+      l->r[k].top = k ? MAX2(l->r[k - 1].top, l->r[k].hi) : l->r[k].hi;
+   /* 0 stands for a result not known yet. */
+   p_atomic_set(&l->gen, l->gen + 1 ? l->gen + 1 : 1);
+}
+
+bool
+panvk_g2_bufs_hit(const struct panvk_g2_buf_list *l, uint64_t lo, uint64_t hi)
+{
+   const uint32_t k = g2_bufs_find(l, hi);
+
+   return l->lost || (k && l->r[k - 1].top > lo);
+}
+
+static void
+g2_bufs_add(struct panvk_device *dev, struct panvk_buffer *buffer, unsigned which)
+{
+   struct panvk_g2_buf_list *l = &dev->g2_bufs[which];
+   const uint64_t lo = buffer->vk.device_address, hi = lo + buffer->vk.size;
+
+   simple_mtx_lock(&l->lock);
+   if (!(buffer->g2_listed & BITFIELD_BIT(which))) {
+      if (l->count == l->size) {
+         const uint32_t size = MAX2(l->size * 2, 256);
+         struct panvk_g2_buf_range *r = realloc(l->r, size * sizeof(*r));
+
+         if (r) {
+            l->r = r;
+            l->size = size;
+         }
+      }
+      if (l->count < l->size) {
+         const uint32_t at = g2_bufs_find(l, lo);
+
+         memmove(&l->r[at + 1], &l->r[at], (l->count - at) * sizeof(*l->r));
+         l->r[at] = (struct panvk_g2_buf_range){.lo = lo, .hi = hi};
+         l->count++;
+         buffer->g2_listed |= BITFIELD_BIT(which);
+         g2_bufs_changed(l, at);
+      } else {
+         l->lost = true;
+         g2_bufs_changed(l, l->count);
+      }
+   }
+   simple_mtx_unlock(&l->lock);
+}
+
+static void
+g2_bufs_remove(struct panvk_device *dev, struct panvk_buffer *buffer, unsigned which)
+{
+   struct panvk_g2_buf_list *l = &dev->g2_bufs[which];
+   const uint64_t lo = buffer->vk.device_address, hi = lo + buffer->vk.size;
+
+   simple_mtx_lock(&l->lock);
+   if (buffer->g2_listed & BITFIELD_BIT(which)) {
+      for (uint32_t k = g2_bufs_find(l, lo); k < l->count && l->r[k].lo == lo; k++) {
+         if (l->r[k].hi != hi)
+            continue;
+         memmove(&l->r[k], &l->r[k + 1], (l->count - k - 1) * sizeof(*l->r));
+         l->count--;
+         g2_bufs_changed(l, k);
+         break;
+      }
+      buffer->g2_listed &= ~BITFIELD_BIT(which);
+   }
+   simple_mtx_unlock(&l->lock);
+}
+
+VKAPI_ATTR VkDeviceAddress VKAPI_CALL
+panvk_GetBufferDeviceAddress(VkDevice _device, const VkBufferDeviceAddressInfo *pInfo)
+{
+   VK_FROM_HANDLE(panvk_device, device, _device);
+   VK_FROM_HANDLE(panvk_buffer, buffer, pInfo->buffer);
+
+   /* Whoever asks may hand the address to a shader, whatever the usage says. */
+   if (buffer->vk.device_address) {
+      g2_bufs_add(device, buffer, 0);
+      g2_bufs_add(device, buffer, 1);
+   }
+   return buffer->vk.device_address;
+}
+
+VKAPI_ATTR uint64_t VKAPI_CALL
+panvk_GetBufferOpaqueCaptureAddress(VkDevice _device,
+                                    const VkBufferDeviceAddressInfo *pInfo)
+{
+   VK_FROM_HANDLE(panvk_buffer, buffer, pInfo->buffer);
+
+   return buffer->vk.device_address;
+}
+
+static uint64_t
+panvk_buffer_get_sparse_size(const struct panvk_buffer *buffer)
+{
+   struct panvk_device *device = to_panvk_device(buffer->vk.base.device);
+   uint64_t buffer_size = buffer->vk.size;
+   uint64_t page_size = panvk_get_gpu_page_size(device);
+   return ALIGN_POT(buffer_size, page_size);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_GetDeviceBufferMemoryRequirements(VkDevice _device,
+                                        const VkDeviceBufferMemoryRequirements *pInfo,
+                                        VkMemoryRequirements2 *pMemoryRequirements)
+{
+   VK_FROM_HANDLE(panvk_device, device, _device);
+   struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(device->vk.physical);
+
+   /* For sparse resources alignment specifies binding granularity, rather than
+    * the alignment requirement. It's up to us to satisfy the alignment
+    * requirement when allocating the VA range.
+    */
+   const uint64_t align =
+      pInfo->pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT
+         ? panvk_get_gpu_page_size(device)
+         : 64;
+   const uint64_t size = align64(pInfo->pCreateInfo->size, align);
+
+   pMemoryRequirements->memoryRequirements.memoryTypeBits =
+      BITFIELD_MASK(phys_dev->memory.type_count);
+   pMemoryRequirements->memoryRequirements.alignment = align;
+   pMemoryRequirements->memoryRequirements.size = size;
+
+   vk_foreach_struct_const(sType, ext, pMemoryRequirements->pNext) {
+      switch (sType) {
+      case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
+         VkMemoryDedicatedRequirements *dedicated = (void *)ext;
+         dedicated->requiresDedicatedAllocation = false;
+         dedicated->prefersDedicatedAllocation = dedicated->requiresDedicatedAllocation;
+         break;
+      }
+      default:
+         vk_debug_ignored_stype(sType);
+         break;
+      }
+   }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_BindBufferMemory2(VkDevice _device, uint32_t bindInfoCount,
+                        const VkBindBufferMemoryInfo *pBindInfos)
+{
+   VK_FROM_HANDLE(panvk_device, device, _device);
+
+   for (uint32_t i = 0; i < bindInfoCount; i++) {
+      VK_FROM_HANDLE(panvk_device_memory, mem, pBindInfos[i].memory);
+      VK_FROM_HANDLE(panvk_buffer, buffer, pBindInfos[i].buffer);
+      const VkBindMemoryStatus *bind_status =
+         vk_find_struct_const(&pBindInfos[i], BIND_MEMORY_STATUS);
+
+      assert(!(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT));
+      assert(buffer->vk.device_address == 0);
+      assert(mem != NULL);
+
+      if (bind_status)
+         *bind_status->pResult = VK_SUCCESS;
+
+      buffer->vk.device_address = mem->addr.dev + pBindInfos[i].memoryOffset;
+      /* One for copies only cannot be read by a draw. */
+      if (buffer->vk.usage &
+          ~(VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT))
+         g2_bufs_add(device, buffer, 0);
+      if (buffer->vk.usage & VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT)
+         g2_bufs_add(device, buffer, 1);
+      panvk_g2_alias_add(device, &buffer->g2_alias, NULL, buffer->vk.device_address,
+                         buffer->vk.size);
+
+      panvk_address_binding_report(device, &buffer->vk.base,
+                                   buffer->vk.device_address, buffer->vk.size,
+                                   VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_CreateBuffer(VkDevice _device, const VkBufferCreateInfo *pCreateInfo,
+                   const VkAllocationCallbacks *pAllocator, VkBuffer *pBuffer)
+{
+   VK_FROM_HANDLE(panvk_device, device, _device);
+   struct panvk_buffer *buffer;
+   VkResult result;
+
+   assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+
+   buffer =
+      vk_buffer_create(&device->vk, pCreateInfo, pAllocator, sizeof(*buffer));
+   if (buffer == NULL)
+      return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(device->vk.physical);
+   if (buffer->vk.size > panvk_get_max_buffer_size(phys_dev)) {
+      result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      goto err_destroy_buffer;
+   }
+
+   /* Words promoted from loads through a device address (PAN_G2_BDA_PUSH) can only read a
+    * buffer created with this usage, and the buffer exists before anything writes to it. */
+   if ((buffer->vk.usage & VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT) &&
+       !p_atomic_read(&device->g2_bda_buffer_seen) &&
+       !p_atomic_xchg(&device->g2_bda_buffer_seen, 1))
+      mesa_logi("panvk g2: first buffer with a device address, fragment barriers now hold "
+                "the vertex queue too");
+
+   const VkExternalMemoryBufferCreateInfo *ext =
+      vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+   /* Host memory has one GPU address unless it is imported twice, which AllocateMemory sees. */
+   if (ext &&
+       (ext->handleTypes & ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) &&
+       !p_atomic_xchg(&device->g2_sparse_buffer_seen, 1))
+      mesa_logi("panvk g2: first buffer for external memory, size %llu usage %#llx",
+                (unsigned long long)buffer->vk.size, (unsigned long long)buffer->vk.usage);
+
+   if (buffer->vk.usage & VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT) {
+      if (buffer->vk.usage & (VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT |
+                              VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT)) {
+         panvk_g2_ubo_buffers[1]++;
+         if (!p_atomic_read(&device->g2_ubo_storage_seen) &&
+             !p_atomic_xchg(&device->g2_ubo_storage_seen, 1))
+            mesa_logi("panvk g2: first uniform buffer with storage usage (%#llx)",
+                      (unsigned long long)buffer->vk.usage);
+      } else {
+         panvk_g2_ubo_buffers[0]++;
+      }
+   }
+
+   if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+      uint64_t va_range = panvk_buffer_get_sparse_size(buffer);
+
+      p_atomic_set(&device->g2_sparse_buffer_seen, 1);
+      buffer->vk.device_address =
+         panvk_as_alloc(device, PANVK_NO_EXEC_VA_HEAP, va_range,
+                        pan_choose_gpu_va_alignment(device->kmod.vm, va_range));
+      if (!buffer->vk.device_address) {
+         result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         goto err_destroy_buffer;
+      }
+
+      if ((buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) ||
+          PANVK_DEBUG(FORCE_BLACKHOLE)) {
+         /* Map last so that we don't have a possibility of getting any more
+          * errors, in which case we'd have to unmap.
+          */
+         struct pan_kmod_vm_op map = {
+            .type = PAN_KMOD_VM_OP_TYPE_MAP,
+            .va = {
+               .start = buffer->vk.device_address,
+               .size = va_range,
+            },
+            .flags = PAN_KMOD_VM_OP_OP_MAP_SPARSE,
+         };
+
+         int ret = pan_kmod_vm_bind(device->kmod.vm,
+                                    PAN_KMOD_VM_OP_MODE_IMMEDIATE, &map, 1);
+         if (ret) {
+            result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            goto err_free_va;
+         }
+      }
+   }
+
+   if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
+      panvk_address_binding_report(device, &buffer->vk.base,
+                                   buffer->vk.device_address,
+                                   panvk_buffer_get_sparse_size(buffer),
+                                   VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
+
+   *pBuffer = panvk_buffer_to_handle(buffer);
+
+   return VK_SUCCESS;
+
+err_free_va:
+   if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
+      panvk_as_free(device, buffer->vk.device_address,
+                    panvk_buffer_get_sparse_size(buffer));
+
+err_destroy_buffer:
+   vk_buffer_destroy(&device->vk, pAllocator, &buffer->vk);
+   return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_DestroyBuffer(VkDevice _device, VkBuffer _buffer,
+                    const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(panvk_device, device, _device);
+   VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
+
+   if (!buffer)
+      return;
+
+   panvk_g2_alias_remove(device, &buffer->g2_alias);
+   if (buffer->g2_listed) {
+      g2_bufs_remove(device, buffer, 0);
+      g2_bufs_remove(device, buffer, 1);
+   }
+
+   if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+      uint64_t va_range = panvk_buffer_get_sparse_size(buffer);
+
+      panvk_address_binding_report(device, &buffer->vk.base,
+                                   buffer->vk.device_address, va_range,
+                                   VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
+
+      struct pan_kmod_vm_op unmap = {
+         .type = PAN_KMOD_VM_OP_TYPE_UNMAP,
+         .va = {
+            .start = buffer->vk.device_address,
+            .size = va_range,
+         },
+      };
+      ASSERTED int ret = pan_kmod_vm_bind(
+         device->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &unmap, 1);
+      assert(!ret);
+
+      panvk_as_free(device, buffer->vk.device_address, va_range);
+   } else if (buffer->vk.device_address) {
+      panvk_address_binding_report(device, &buffer->vk.base,
+                                   buffer->vk.device_address, buffer->vk.size,
+                                   VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
+   }
+
+   vk_buffer_destroy(&device->vk, pAllocator, &buffer->vk);
+}

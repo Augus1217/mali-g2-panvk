@@ -1,0 +1,11 @@
+# 更新记录
+
+[English](CHANGELOG.md)
+
+## [0.1.0-preview.1](../../releases/tag/v0.1.0-preview.1) - 2026-12-27
+
+首个公开版，用于 Mali-G2-Ultra-NX（Valhall v15）。
+
+- 提供两种包：可自选 Vulkan 驱动的 Android 应用用的单包，DroidDeck 0.9.0 用的 Android/Linux 合包。
+- 提前深度测试，默认打开，`PANVK_G2_EARLY_ZS=0` 关闭。
+- Android 上有性能浮层、限帧和补帧，默认关闭；补帧在 TOTKDroid 里默认打开。

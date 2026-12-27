@@ -1,0 +1,165 @@
+#!/bin/sh
+# Build the driver for Android (arm64, API 31) and package it into dist/.
+#
+# usage: ./build.sh [path-to-android-ndk]
+#   The NDK can also come from ANDROID_NDK_HOME or ANDROID_NDK_ROOT. Linux only (WSL works): the
+#   first stage builds host tools that need LLVM.
+#   BUILD_DIR overrides the Android build directory (default: build-android).
+#   GRALLOC=0 builds without the IMapper 4.0 gralloc backend (see README.md, Android).
+#   OPT=0 builds for plain armv8-a.
+#   PGO=generate builds a driver that counts what it executes (use another BUILD_DIR), PGO=off one
+#   that ignores the profile in android/pgo (see README.md there); the default uses it.
+#   LSFG=1 builds frame generation's LSFG mode in (src/panfrost/vulkan/lsfg, GPL-3.0-or-later: such a
+#   driver is GPL-3.0-or-later as a whole).
+#
+# Two stages:
+#   1. build-host: mesa_clc, vtn_bindgen2 and panfrost_compile, native, from this tree. They
+#      compile the driver's OpenCL helper kernels (libpan, poly) at build time, so they have to be
+#      built from the same compiler sources as the driver.
+#   2. build-android: libvulkan_panfrost.so, cross-compiled with the NDK, using those tools,
+#      after generating the link stubs for the gralloc backend (android/gralloc/mkstubs.py).
+#
+# Requires: meson, ninja, python3 (mako, packaging, pyyaml), pkg-config, glslangValidator, and for
+# stage 1 LLVM with clang, libclc and the SPIR-V LLVM translator of one major version (Ubuntu:
+# llvm-dev libclang-dev libclc-XX-dev libllvmspirvlib-XX-dev clang).
+set -eu
+
+cd "$(dirname "$0")"
+
+NDK="${1:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+   echo "error: pass the Android NDK path or set ANDROID_NDK_HOME" >&2
+   exit 1
+fi
+
+case "$(uname -s)" in
+   Linux*) HOST=linux-x86_64 ;;
+   *) echo "error: build on Linux (or WSL); stage 1 needs LLVM" >&2; exit 1 ;;
+esac
+
+BIN="$NDK/toolchains/llvm/prebuilt/$HOST/bin"
+CXXLIB="$NDK/toolchains/llvm/prebuilt/$HOST/sysroot/usr/lib/aarch64-linux-android"
+if [ ! -x "$BIN/aarch64-linux-android31-clang" ]; then
+   echo "error: no API 31 arm64 compiler in $BIN" >&2
+   exit 1
+fi
+
+for tool in meson ninja python3 pkg-config glslangValidator; do
+   if ! command -v "$tool" >/dev/null 2>&1; then
+      echo "error: $tool not found in PATH" >&2
+      exit 1
+   fi
+done
+
+# --- stage 1: host tools ----------------------------------------------------------------------
+HOSTB=build-host
+if [ ! -f "$HOSTB/build.ninja" ]; then
+   meson setup "$HOSTB" \
+      -Dbuildtype=debugoptimized \
+      -Dmesa-clc=enabled -Dprecomp-compiler=enabled \
+      -Dvulkan-drivers=panfrost -Dgallium-drivers= -Dplatforms= -Dllvm=enabled \
+      -Dgles1=disabled -Dgles2=disabled -Degl=disabled -Dglx=disabled -Dgbm=disabled \
+      -Dtools= -Dvideo-codecs= \
+      -Dallow-fallback-for=libdrm --force-fallback-for=libdrm,expat,zlib \
+      -Dlibdrm:default_library=static
+fi
+ninja -C "$HOSTB" src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 \
+   src/panfrost/clc/panfrost_compile
+mkdir -p "$HOSTB/bin"
+cp "$HOSTB/src/compiler/clc/mesa_clc" "$HOSTB/src/compiler/spirv/vtn_bindgen2" \
+   "$HOSTB/src/panfrost/clc/panfrost_compile" "$HOSTB/bin/"
+PATH="$PWD/$HOSTB/bin:$PATH"
+export PATH
+
+# --- stage 2: the driver ----------------------------------------------------------------------
+BUILD="${BUILD_DIR:-build-android}"
+mkdir -p "$BUILD" "$BUILD/pkgconfig-empty"
+
+GRALLOC_DEPS=
+if [ "${GRALLOC:-1}" != 0 ]; then
+   # Headers from android/gralloc, stand-in libraries generated here: nothing from a device.
+   GRALLOC_DEPS="$PWD/$BUILD/gralloc"
+   rm -rf "$GRALLOC_DEPS"
+   mkdir -p "$GRALLOC_DEPS"
+   cp -r android/gralloc/include android/gralloc/abi_override "$GRALLOC_DEPS/"
+   python3 android/gralloc/mkstubs.py "$BIN/aarch64-linux-android31-clang" "$GRALLOC_DEPS/libs-a12"
+fi
+
+cat > "$BUILD/cross.ini" <<EOF
+[binaries]
+c = '$BIN/aarch64-linux-android31-clang'
+cpp = '$BIN/aarch64-linux-android31-clang++'
+ar = '$BIN/llvm-ar'
+strip = '$BIN/llvm-strip'
+pkg-config = 'pkg-config'
+
+[properties]
+# Keep the host's .pc files out of the cross build.
+pkg_config_libdir = ['$PWD/$BUILD/pkgconfig-empty']
+# Link the NDK C++ runtime statically by path. With -static-libstdc++ alone the C++ runtime
+# symbols resolve against the gralloc stub libc++.so, the driver gains NEEDED libc++.so and apps
+# crash at device creation.
+cpp_link_args = ['-static-libstdc++', '$CXXLIB/libc++_static.a', '$CXXLIB/libc++abi.a']
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+EOF
+
+# Recording is bound by one CPU thread in heavy games. Every Mali v15 sits next to armv9 cores; no SVE,
+# the loops here are short. No LTO: Mesa refuses it (random failures).
+ARCH=
+OPTS=
+[ "${OPT:-1}" = 0 ] || ARCH="-march=armv8.6-a -mtune=cortex-x925"
+PROFDATA="$PWD/android/pgo/driver.profdata"
+case "${PGO:-use}" in
+   generate) OPTS="$OPTS -Db_pgo=generate"; ARCH="$ARCH -DPANVK_G2_PGO_GENERATE=1" ;;
+   use)
+      if [ -f "$PROFDATA" ]; then
+         # meson's b_pgo=use has no place for the file name.
+         OPTS="$OPTS -Db_pgo=off"
+         ARCH="$ARCH -fprofile-use=$PROFDATA -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled"
+      else
+         OPTS="$OPTS -Db_pgo=off"
+      fi ;;
+   *) OPTS="$OPTS -Db_pgo=off" ;;
+esac
+
+if [ ! -f "$BUILD/build.ninja" ]; then
+   meson setup "$BUILD" --cross-file "$BUILD/cross.ini" \
+      -Dbuildtype=debugoptimized -Db_ndebug=true \
+      -Dplatforms=android -Dplatform-sdk-version=31 -Dandroid-stub=true -Dandroid-strict=false \
+      -Dandroid-libbacktrace=disabled \
+      -Dvulkan-drivers=panfrost -Dgallium-drivers= -Dvulkan-layers= -Dtools= -Dvideo-codecs= \
+      -Dxclipse-gralloc-deps="$GRALLOC_DEPS" \
+      -Dmesa-clc=system -Dprecomp-compiler=system \
+      -Dllvm=disabled -Dzstd=disabled -Dlmsensors=disabled -Dperfetto=false \
+      -Dglx=disabled -Dgbm=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled \
+      -Dallow-fallback-for=libdrm,perfetto --force-fallback-for=expat,libdrm,zlib \
+      -Dlibdrm:default_library=static -Dexpat:default_library=static -Dzlib:default_library=static
+else
+   # An existing build directory follows GRALLOC too.
+   meson configure "$BUILD" -Dxclipse-gralloc-deps="$GRALLOC_DEPS"
+fi
+[ "${LSFG:-0}" = 1 ] && OPTS="$OPTS -Dpanvk-g2-lsfg=true" || OPTS="$OPTS -Dpanvk-g2-lsfg=false"
+meson configure "$BUILD" $OPTS -Dc_args="$ARCH" -Dcpp_args="$ARCH"
+
+# The internal shaders are compiled here, by the host tool, which has the defaults of a Linux
+# driver. Keep these at what they were before the Linux defaults changed.
+export PAN_G2_ISEL2="${PAN_G2_ISEL2:-0}" PAN_G2_LATENCY="${PAN_G2_LATENCY:-96}"
+export PAN_G2_BDA_PUSH="${PAN_G2_BDA_PUSH:-197}" PAN_G2_IDVS_MERGE="${PAN_G2_IDVS_MERGE:-0}"
+export PAN_G2_REASSOC="${PAN_G2_REASSOC:-0}" PAN_G2_PREAMBLE="${PAN_G2_PREAMBLE:-0}" PAN_G2_UNROLL="${PAN_G2_UNROLL:-0}"
+export PAN_G2_FAU_SLOTS="${PAN_G2_FAU_SLOTS:-64}"
+
+ninja -C "$BUILD" src/panfrost/vulkan/libvulkan_panfrost.so
+
+if "$BIN/llvm-readelf" -d "$BUILD/src/panfrost/vulkan/libvulkan_panfrost.so" | grep -q 'libc++'; then
+   echo "error: libvulkan_panfrost.so needs libc++.so, apps would crash at device creation" >&2
+   exit 1
+fi
+
+mkdir -p dist
+"$BIN/llvm-strip" -o "$BUILD/libvulkan_panfrost.so" "$BUILD/src/panfrost/vulkan/libvulkan_panfrost.so"
+python3 android/package.py "$BUILD/libvulkan_panfrost.so" dist

@@ -1,0 +1,41 @@
+# 设置
+
+[English](settings.md)
+
+这些设置都可以不动。驱动在游戏启动时读取，改完要重启游戏。
+
+| 名称 | 取值 | 作用 |
+| --- | --- | --- |
+| `PANVK_G2_EARLY_ZS` | `1`（默认）、`0` | 提前深度测试。物体互相遮挡时省掉一部分绘制，没有遮挡时可能稍慢。 |
+| `PANVK_G2_ANISO` | `0`（默认）、`2` 到 `16` | 三线性纹理的各向异性过滤下限，不会降低游戏自己的设置。 |
+| `PANVK_G2_FPS_LIMIT` | `0`（默认）、`10` 到 `240` | 限制帧率。 |
+
+只在 Android 上有效：
+
+| 名称 | 取值 | 作用 |
+| --- | --- | --- |
+| `PANVK_G2_HUD` | `0`（默认）、`1`、`2` | 性能浮层：`1` 显示帧率，`2` 再加帧时间。 |
+| `PANVK_G2_HUD_POS` | `0` 到 `3` | 左上（默认）、右上、左下、右下。 |
+| `PANVK_G2_HUD_SIZE` | `1` 到 `4`，默认 `2` | 浮层大小。 |
+| `PANVK_G2_FRAMEGEN` | `0`、`3` | 补帧：`3` 在游戏的两帧之间插入一帧。只有 TOTKDroid 默认打开。 |
+
+## Android
+
+在 `/storage/emulated/0/Android/data/<包名>/files/panvk.conf` 里按 `名称=值` 每行写一个：
+
+```
+PANVK_G2_EARLY_ZS=0
+PANVK_G2_HUD=1
+```
+
+有「所有文件访问」权限的应用也可以用 `/storage/emulated/0/panvk/<包名>.conf`，同一文件夹里的 `all.conf` 对所有这类应用生效。
+
+也可以用 adb 对所有应用设置，重启设备后失效。属性名是 `debug.mesa.` 加上小写的名称，下划线换成点。它优先于上面的文件。
+
+```sh
+adb shell setprop debug.mesa.panvk.g2.early.zs 0
+```
+
+## DroidDeck
+
+在 Steam 设置 → Games → Game environment → Custom 里填名称和值，例如 `PANVK_G2_EARLY_ZS` 和 `0`。
