@@ -20,7 +20,13 @@ PanVK is not a conformant Vulkan implementation on this GPU. Keep a driver that 
 
 ## Install
 
-Download one ZIP from [Releases](../../releases).
+Download from [panvk.dotslash.pro](https://panvk.dotslash.pro) or [Releases](../../releases). Use the first one if GitHub does not load.
+
+**O3 Driver Assistant (optional, in Chinese)**
+
+`O3-Driver-Assistant-0.8.apk` checks for new versions and downloads the driver to the `Download/PanVK` folder on the tablet; you then import it as below. It also sets driver options for Android games. The driver works without it.
+
+**Driver**
 
 | Use | ZIP | Steps |
 | --- | --- | --- |

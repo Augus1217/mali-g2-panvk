@@ -2,6 +2,14 @@
 
 [简体中文](CHANGELOG.zh-CN.md)
 
+## O3 Driver Assistant 0.8 - 2026-12-28
+
+First public version of the companion app.
+
+- Checks for new versions and downloads the driver in the app.
+- Updates itself.
+- Sets driver options per Android game.
+
 ## [0.1.0-preview.3](../../releases/tag/v0.1.0-preview.3) - 2026-12-28
 
 - DroidDeck: a `droiddeck-env` settings file makes the Steam interface draw with Vulkan. Scrolling is smoother, and the overlay menus no longer have a black background.

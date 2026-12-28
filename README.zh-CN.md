@@ -20,7 +20,13 @@ PanVK 在这款 GPU 上没有通过 Vulkan 一致性认证。请留一个能正�
 
 ## 安装
 
-在 [Releases](../../releases) 下载一个 ZIP。
+在 [panvk.dotslash.pro](https://panvk.dotslash.pro) 或 [Releases](../../releases) 下载。打不开 GitHub 就用前一个。
+
+**O3 驱动助手（可选）**
+
+`O3-Driver-Assistant-0.8.apk` 会检查新版本，把驱动下载到平板的「下载/PanVK」文件夹，再由你按下面的步骤导入。它还能给 Android 游戏调驱动选项。不装它也能用驱动。
+
+**驱动**
 
 | 用途 | ZIP | 步骤 |
 | --- | --- | --- |
