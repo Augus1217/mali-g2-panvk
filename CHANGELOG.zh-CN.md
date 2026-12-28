@@ -2,6 +2,12 @@
 
 [English](CHANGELOG.md)
 
+## O3 驱动助手 0.11 - 2026-12-28
+
+- 界面支持中文和英文，跟随系统语言。
+- 精简界面文字。
+- 加入支持开发的链接。
+
 ## O3 驱动助手 0.10 - 2026-12-28
 
 - 驱动重新分成两个 ZIP：DroidDeck 用一个，其他 Android 应用用另一个。
@@ -27,7 +33,7 @@
 
 ## [0.1.0-o1-experimental.1](../../releases/tag/v0.1.0-o1-experimental.1) - 2026-12-27
 
-单独给玄戒 O1（Immortalis-G925，Valhall v13）的包。**没有在实机上测试过。**
+玄戒 O1（Immortalis-G925，Valhall v13）的实验包，尚未在实机上测试。
 
 - Linux 端在 Valhall v13 上支持几何着色器和曲面细分。
 - 按 v13 的内核驱动调整内存、队列和 tiler 堆的默认值。

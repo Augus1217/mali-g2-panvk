@@ -2,13 +2,17 @@
 
 [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Settings](docs/settings.md)
 
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/dotslash)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/dotslash)
+[![Afdian](https://img.shields.io/badge/Afdian-support-946CE6)](https://ifdian.net/a/anothervaporauth)
+
 A Vulkan driver for Arm Mali-G2-Ultra-NX (Valhall v15) on stock Android and on DroidDeck's Linux runtime. It is Mesa's PanVK running on the kernel driver the device already has (kbase, `/dev/mali0`), so it needs no root and leaves the system driver in place.
 
 It is based on [JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk), the port of PanVK to kbase, and on [Mesa](https://gitlab.freedesktop.org/mesa/mesa).
 
-## Status
+## Requirements
 
-Experimental. Tested only on a Xiaomi tablet with XRing O3. There is a separate, untested build for [XRing O1](#xring-o1-untested). Other Mali GPUs are not supported by this project.
+A tablet with XRing O3. For XRing O1, see [below](#xring-o1-experimental).
 
 | | Requirement |
 | --- | --- |
@@ -16,21 +20,23 @@ Experimental. Tested only on a Xiaomi tablet with XRing O3. There is a separate,
 | Android | 12 (API 31) or later |
 | Linux runtime | glibc 2.38 or later |
 
-PanVK is not a conformant Vulkan implementation on this GPU. Keep a driver that works for you at hand.
-
 ## Install
 
 Download from [panvk.dotslash.pro](https://panvk.dotslash.pro) or [Releases](../../releases). Use the first one if GitHub does not load.
 
-**O3 Driver Assistant (optional, in Chinese)**
+**O3 Driver Assistant (optional)**
 
-`O3-Driver-Assistant-0.10.apk` checks for new versions and downloads the driver to the `Download/PanVK` folder on the tablet; you then import it as below. It also sets driver options for Android games. With root, it can make DroidDeck draw the Steam interface with Vulkan, which is smoother. The driver works without the app.
+`O3-Driver-Assistant-0.11.apk`, in English and Chinese:
+
+- Checks for new versions and downloads the driver to `Download/PanVK` on the tablet.
+- Sets driver options per Android game.
+- With root, makes DroidDeck draw the Steam interface with Vulkan for smoother scrolling.
 
 **Driver**
 
 | App | ZIP | Steps |
 | --- | --- | --- |
-| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview3-Pair.zip` | More → Components → GPU drivers → Mix and match → Import .zip. |
+| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview3-Pair.zip` | More → Components → Drivers → Mix and match → Import .zip. |
 | Android app with a Vulkan driver picker | `PanVK-Mali-G2-Preview3-Android.zip` | Import it in the app's GPU driver settings, select it, restart the app. |
 
 In DroidDeck, choose Preview 3 as the Linux runtime driver and leave the Android display driver as imported (Auto). Tapping Auto again can clear the runtime driver and turn MaliBridge back on. Keep MaliBridge and Venus off, then restart the session.
@@ -39,13 +45,13 @@ To go back, select your previous driver in the same place and restart the app or
 
 If a game gets slower, try turning [early depth testing](docs/settings.md) off.
 
-## XRing O1 (untested)
+## XRing O1 (experimental)
 
-**This build has never run on a real XRing O1 device.** It was only checked on a PC, with a stand-in for the kernel driver that does not draw anything. Expect wrong graphics, crashes, or a device that hangs and restarts. Save your work first.
+Not yet tested on a real device; save your work before you try it.
 
 Download it from [XRing O1 Experimental 1](../../releases/tag/v0.1.0-o1-experimental.1). The steps are the same as above, with `PanVK-XRing-O1-Experimental1-Pair.zip` for DroidDeck and `PanVK-XRing-O1-Experimental1-Android.zip` for other Android apps.
 
-If you try it, please open an [issue](../../issues) with your device, the app or game, what you saw and a log if you have one. "It works" helps too. On XRing O3, use Preview 3.
+If you try it, please tell us in an [issue](../../issues): your device, the app or game, what you saw, and a log if you have one.
 
 ## Build
 
@@ -59,10 +65,14 @@ cd driver
 
 The ZIPs are in `driver/dist/`. See [Building the driver](driver/README.md) for the tools and options.
 
+## Support
+
+The driver and the app are free. If they help you, you can support the work on [Ko-fi](https://ko-fi.com/dotslash), [Buy Me a Coffee](https://buymeacoffee.com/dotslash) or [Afdian](https://ifdian.net/a/anothervaporauth).
+
 ## License
 
 MIT, see [LICENSE](LICENSE). Some files are under other licenses, listed in [THIRD_PARTY_NOTICES.md](driver/THIRD_PARTY_NOTICES.md).
 
-`driver/src/panfrost/vulkan/lsfg` is GPL-3.0-or-later. It is off by default and not in the released ZIPs. A driver built with `LSFG=1` is GPL-3.0-or-later as a whole.
+`driver/src/panfrost/vulkan/lsfg` is GPL-3.0-or-later and is built in only with `LSFG=1`. Such a driver is GPL-3.0-or-later as a whole.
 
 The code was written with heavy use of AI tools. This project is not affiliated with Arm, Xiaomi, Google, DroidDeck or the Mesa project.

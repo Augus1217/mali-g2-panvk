@@ -2,7 +2,7 @@
 
 [简体中文](settings.zh-CN.md)
 
-Nothing here has to be set. The driver reads settings when a game starts, so restart the game after a change.
+The driver reads settings when a game starts, so restart the game after a change.
 
 | Name | Values | Effect |
 | --- | --- | --- |

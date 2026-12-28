@@ -2,6 +2,12 @@
 
 [简体中文](CHANGELOG.zh-CN.md)
 
+## O3 Driver Assistant 0.11 - 2026-12-28
+
+- The app is in English and Chinese, and follows the system language.
+- Shorter text throughout.
+- Links to support the project.
+
 ## O3 Driver Assistant 0.10 - 2026-12-28
 
 - The driver is two ZIPs again: one for DroidDeck, one for other Android apps.
@@ -27,7 +33,7 @@ First public version of the companion app.
 
 ## [0.1.0-o1-experimental.1](../../releases/tag/v0.1.0-o1-experimental.1) - 2026-12-27
 
-Separate build for XRing O1 (Immortalis-G925, Valhall v13). **Not tested on real hardware.**
+Experimental build for XRing O1 (Immortalis-G925, Valhall v13), not yet tested on a real device.
 
 - Geometry and tessellation shaders on Valhall v13, on the Linux side.
 - Memory, queue and tiler heap defaults for the v13 kernel driver.
