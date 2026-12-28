@@ -24,18 +24,14 @@ PanVK 在这款 GPU 上没有通过 Vulkan 一致性认证。请留一个能正�
 
 **O3 驱动助手（可选）**
 
-`O3-Driver-Assistant-0.9.apk` 会检查新版本，把驱动下载到平板的「下载/PanVK」文件夹，再由你按下面的步骤导入。它还能给 Android 游戏调驱动选项。有 root 时，可以让 DroidDeck 的 Steam 界面用 Vulkan 绘制，更流畅。不装它也能用驱动。
+`O3-Driver-Assistant-0.10.apk` 会检查新版本，把驱动下载到平板的「下载/PanVK」文件夹，再由你按下面的步骤导入。它还能给 Android 游戏调驱动选项。有 root 时，可以让 DroidDeck 的 Steam 界面用 Vulkan 绘制，更流畅。不装它也能用驱动。
 
 **驱动**
 
-所有应用都用 `PanVK-Mali-G2-Preview3.zip`。
-
-| 应用 | 步骤 |
-| --- | --- |
-| 可自选 Vulkan 驱动的 Android 应用 | 在应用的 GPU 驱动设置里导入 ZIP 并选中，重启应用。 |
-| DroidDeck 0.9.0 | 更多 → 组件 → 图形驱动 → 自由搭配 → 导入 .zip。 |
-
-有的应用不接受带文件夹的 ZIP，例如 Lost Odyssey 1.2.3 及以前，请用[不带文件夹的 ZIP](https://dl.dotslash.pro/panvk/driver/0.1.0-preview.3/PanVK-Mali-G2-Preview3-Android.zip)。
+| 应用 | ZIP | 步骤 |
+| --- | --- | --- |
+| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview3-Pair.zip` | 更多 → 组件 → 图形驱动 → 自由搭配 → 导入 .zip。 |
+| 可自选 Vulkan 驱动的 Android 应用 | `PanVK-Mali-G2-Preview3-Android.zip` | 在应用的 GPU 驱动设置里导入并选中，重启应用。 |
 
 在 DroidDeck 里，Linux 运行时驱动选 Preview 3，Android 显示驱动保持导入后的「自动」。再点一次「自动」可能会清空运行时驱动，并重新打开 Mali 桥接。关闭 Mali 桥接和 Venus，然后重启会话。
 
@@ -47,7 +43,7 @@ PanVK 在这款 GPU 上没有通过 Vulkan 一致性认证。请留一个能正�
 
 **这个包从没在真正的玄戒 O1 设备上运行过。** 只在电脑上用模拟的内核驱动检查过，那个环境不会真的画出画面。可能花屏、闪退，也可能让设备卡死重启，试之前先存好东西。
 
-在 [XRing O1 Experimental 1](../../releases/tag/v0.1.0-o1-experimental.1) 下载，步骤和上面一样，ZIP 换成 `PanVK-XRing-O1-Experimental1.zip`。
+在 [XRing O1 Experimental 1](../../releases/tag/v0.1.0-o1-experimental.1) 下载，步骤和上面一样，DroidDeck 用 `PanVK-XRing-O1-Experimental1-Pair.zip`，其他 Android 应用用 `PanVK-XRing-O1-Experimental1-Android.zip`。
 
 试过的话，请在 [Issues](../../issues) 告诉我们设备型号、用的应用或游戏、看到了什么，有日志请附上。能正常用也请说一声。玄戒 O3 请用 Preview 3。
 

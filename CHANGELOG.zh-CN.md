@@ -2,6 +2,10 @@
 
 [English](CHANGELOG.md)
 
+## O3 驱动助手 0.10 - 2026-12-28
+
+- 驱动重新分成两个 ZIP：DroidDeck 用一个，其他 Android 应用用另一个。
+
 ## O3 驱动助手 0.9 - 2026-12-28
 
 - 驱动只下载一个 ZIP。
@@ -17,7 +21,6 @@
 
 ## [0.1.0-preview.3](../../releases/tag/v0.1.0-preview.3) - 2026-12-28
 
-- DroidDeck 和 Android 应用共用一个 ZIP。
 - DroidDeck：等别的程序画完时由 GPU 等待，不再占住 CPU。
 - DroidDeck：合成器可以用高优先级的 GPU 队列。
 - 修正 `vkCopyImageToImage` 在两张图布局不同时写错位置。

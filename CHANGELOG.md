@@ -2,6 +2,10 @@
 
 [简体中文](CHANGELOG.zh-CN.md)
 
+## O3 Driver Assistant 0.10 - 2026-12-28
+
+- The driver is two ZIPs again: one for DroidDeck, one for other Android apps.
+
 ## O3 Driver Assistant 0.9 - 2026-12-28
 
 - Downloads the driver as one ZIP.
@@ -17,7 +21,6 @@ First public version of the companion app.
 
 ## [0.1.0-preview.3](../../releases/tag/v0.1.0-preview.3) - 2026-12-28
 
-- One ZIP for DroidDeck and for Android apps.
 - DroidDeck: the GPU waits for other programs' frames instead of the CPU.
 - DroidDeck: the compositor can use a high-priority GPU queue.
 - `vkCopyImageToImage` no longer writes to the wrong place when the two images have different layouts.

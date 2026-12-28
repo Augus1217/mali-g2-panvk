@@ -24,18 +24,14 @@ Download from [panvk.dotslash.pro](https://panvk.dotslash.pro) or [Releases](../
 
 **O3 Driver Assistant (optional, in Chinese)**
 
-`O3-Driver-Assistant-0.9.apk` checks for new versions and downloads the driver to the `Download/PanVK` folder on the tablet; you then import it as below. It also sets driver options for Android games. With root, it can make DroidDeck draw the Steam interface with Vulkan, which is smoother. The driver works without the app.
+`O3-Driver-Assistant-0.10.apk` checks for new versions and downloads the driver to the `Download/PanVK` folder on the tablet; you then import it as below. It also sets driver options for Android games. With root, it can make DroidDeck draw the Steam interface with Vulkan, which is smoother. The driver works without the app.
 
 **Driver**
 
-`PanVK-Mali-G2-Preview3.zip` is for every app.
-
-| App | Steps |
-| --- | --- |
-| Android app with a Vulkan driver picker | Import the ZIP in the app's GPU driver settings, select it, restart the app. |
-| DroidDeck 0.9.0 | More → Components → GPU drivers → Mix and match → Import .zip. |
-
-An app that refuses a ZIP with folders in it, such as Lost Odyssey up to 1.2.3, needs the [ZIP without them](https://dl.dotslash.pro/panvk/driver/0.1.0-preview.3/PanVK-Mali-G2-Preview3-Android.zip).
+| App | ZIP | Steps |
+| --- | --- | --- |
+| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview3-Pair.zip` | More → Components → GPU drivers → Mix and match → Import .zip. |
+| Android app with a Vulkan driver picker | `PanVK-Mali-G2-Preview3-Android.zip` | Import it in the app's GPU driver settings, select it, restart the app. |
 
 In DroidDeck, choose Preview 3 as the Linux runtime driver and leave the Android display driver as imported (Auto). Tapping Auto again can clear the runtime driver and turn MaliBridge back on. Keep MaliBridge and Venus off, then restart the session.
 
@@ -47,7 +43,7 @@ If a game gets slower, try turning [early depth testing](docs/settings.md) off.
 
 **This build has never run on a real XRing O1 device.** It was only checked on a PC, with a stand-in for the kernel driver that does not draw anything. Expect wrong graphics, crashes, or a device that hangs and restarts. Save your work first.
 
-Download it from [XRing O1 Experimental 1](../../releases/tag/v0.1.0-o1-experimental.1). The steps are the same as above, with `PanVK-XRing-O1-Experimental1.zip`.
+Download it from [XRing O1 Experimental 1](../../releases/tag/v0.1.0-o1-experimental.1). The steps are the same as above, with `PanVK-XRing-O1-Experimental1-Pair.zip` for DroidDeck and `PanVK-XRing-O1-Experimental1-Android.zip` for other Android apps.
 
 If you try it, please open an [issue](../../issues) with your device, the app or game, what you saw and a log if you have one. "It works" helps too. On XRing O3, use Preview 3.
 
