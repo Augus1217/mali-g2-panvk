@@ -2,6 +2,13 @@
 
 [English](CHANGELOG.md)
 
+## [0.1.0-o1-experimental.1](../../releases/tag/v0.1.0-o1-experimental.1) - 2026-12-27
+
+单独给玄戒 O1（Immortalis-G925，Valhall v13）的包。**没有在实机上测试过。**
+
+- Linux 端在 Valhall v13 上支持几何着色器和曲面细分。
+- 按 v13 的内核驱动调整内存、队列和 tiler 堆的默认值。
+
 ## [0.1.0-preview.2](../../releases/tag/v0.1.0-preview.2) - 2026-12-27
 
 - DroidDeck：Steam 界面滑动更流畅，合成画面的 GPU 工作现在排在界面绘制前面。

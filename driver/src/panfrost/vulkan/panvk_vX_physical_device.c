@@ -333,19 +333,21 @@ has_texture_compression_bc(const struct panvk_physical_device *physical_device)
       BITFIELD_BIT(MALI_BC6H_UF16) | BITFIELD_BIT(MALI_BC7_UNORM));
 }
 
-/* Geometry shaders of the CSF architectures (csf/panvk_poly_draw.h). Only v15 was worked on, and
- * Android keeps the features its applications were tested with. */
+/* Geometry shaders of the CSF architectures (csf/panvk_poly_draw.h). v13 was only checked without
+ * hardware. Android keeps the features its applications were tested with. */
 static bool
 panvk_poly_gs(void)
 {
-   return PAN_ARCH == 15 && debug_get_bool_option("PANVK_G2_GS", !DETECT_OS_ANDROID);
+   return (PAN_ARCH == 13 || PAN_ARCH == 15) &&
+          debug_get_bool_option("PANVK_G2_GS", !DETECT_OS_ANDROID);
 }
 
 /* Tessellation shaders of the CSF architectures, in the same place. */
 static bool
 panvk_poly_tess(void)
 {
-   return PAN_ARCH == 15 && debug_get_bool_option("PANVK_G2_TESS", !DETECT_OS_ANDROID);
+   return (PAN_ARCH == 13 || PAN_ARCH == 15) &&
+          debug_get_bool_option("PANVK_G2_TESS", !DETECT_OS_ANDROID);
 }
 
 void

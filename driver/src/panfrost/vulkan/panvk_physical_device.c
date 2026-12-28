@@ -761,10 +761,10 @@ panvk_physical_device_init(struct panvk_physical_device *device,
       device->csf.tiler.chunk_size = 2 * 1024 * 1024;
       device->csf.tiler.initial_chunks = 5;
       device->csf.tiler.max_chunks = 64;
-      /* G2 kbase: the kernel grows the heap on tiler OOM and terminates the group once
+      /* kbase: the kernel grows the heap on tiler OOM and terminates the group once
        * max_chunks is reached ("couldn't handle the OoM event"). 64 chunks (128 MiB) run out
        * on a heavy draw that the vendor driver renders; chunks are only backed on demand. */
-      if (arch == 15 && pan_kmod_dev_is_kbase(device->kmod.dev)) {
+      if ((arch == 13 || arch == 15) && pan_kmod_dev_is_kbase(device->kmod.dev)) {
          device->csf.tiler.max_chunks =
             debug_get_num_option("PANVK_G2_TILER_MAX_CHUNKS", 1024);
          device->csf.tiler.initial_chunks =
@@ -897,7 +897,8 @@ panvk_GetPhysicalDeviceQueueFamilyProperties2(
                 : 0),
          /* On v10+ we can support up to 127 queues but this causes timeout on
             some CTS tests */
-         .queueCount = arch >= 10 && !(arch == 15 && pan_kmod_dev_is_kbase(physical_device->kmod.dev)) ? 2 : 1,
+         .queueCount = arch >= 10 && !((arch == 13 || arch == 15) &&
+                                         pan_kmod_dev_is_kbase(physical_device->kmod.dev)) ? 2 : 1,
          .timestampValidBits =
             arch >= 10 &&
                   physical_device->kmod.dev->props.gpu_can_query_timestamp

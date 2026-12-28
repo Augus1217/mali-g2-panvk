@@ -2,6 +2,13 @@
 
 [简体中文](CHANGELOG.zh-CN.md)
 
+## [0.1.0-o1-experimental.1](../../releases/tag/v0.1.0-o1-experimental.1) - 2026-12-27
+
+Separate build for XRing O1 (Immortalis-G925, Valhall v13). **Not tested on real hardware.**
+
+- Geometry and tessellation shaders on Valhall v13, on the Linux side.
+- Memory, queue and tiler heap defaults for the v13 kernel driver.
+
 ## [0.1.0-preview.2](../../releases/tag/v0.1.0-preview.2) - 2026-12-27
 
 - DroidDeck: scrolling in the Steam interface is smoother. The compositor's GPU work now goes ahead of the interface's.

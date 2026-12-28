@@ -8,7 +8,7 @@ Arm Mali-G2-Ultra-NX（Valhall v15）的 Vulkan 驱动，用于原厂 Android �
 
 ## 状态
 
-实验版。只在搭载玄戒 O3 的小米平板上测过，不支持旧款 Mali GPU。
+实验版。只在搭载玄戒 O3 的小米平板上测过。[玄戒 O1](#玄戒-o1未经实机测试) 另有一个没有实测过的包，其他 Mali GPU 不支持。
 
 | | 要求 |
 | --- | --- |
@@ -32,6 +32,19 @@ PanVK 在这款 GPU 上没有通过 Vulkan 一致性认证。请留一个能正�
 要换回去，在同一个地方选回原来的驱动，重启应用或会话。DroidDeck 还要恢复原来的 Mali 桥接和 Venus 设置。
 
 某个游戏变慢时，可以试着关掉[提前深度测试](docs/settings.zh-CN.md)。
+
+## 玄戒 O1（未经实机测试）
+
+**这个包从没在真正的玄戒 O1 设备上运行过。** 只在电脑上用模拟的内核驱动检查过，那个环境不会真的画出画面。可能花屏、闪退，也可能让设备卡死重启，试之前先存好东西。
+
+在 [XRing O1 Experimental 1](../../releases/tag/v0.1.0-o1-experimental.1) 下载，步骤和上面一样，换成这两个 ZIP：
+
+| 用途 | ZIP |
+| --- | --- |
+| 可自选 Vulkan 驱动的 Android 应用 | `PanVK-XRing-O1-Experimental1-Android.zip` |
+| DroidDeck 0.9.0 | `PanVK-XRing-O1-Experimental1-Pair.zip` |
+
+试过的话，请在 [Issues](../../issues) 告诉我们设备型号、用的应用或游戏、看到了什么，有日志请附上。能正常用也请说一声。玄戒 O3 请用 Preview 2。
 
 ## 编译
 

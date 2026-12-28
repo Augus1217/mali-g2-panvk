@@ -67,8 +67,8 @@ DEBUG_GET_ONCE_NUM_OPTION(kbase_flush_mode, "PANVK_KBASE_FLUSH_MODE", 0)
  * the way panthor's job prologue flush does. 0: always flush. */
 DEBUG_GET_ONCE_NUM_OPTION(kbase_flush_id, "PANVK_KBASE_FLUSH_ID", 1)
 /* Memory group of ordinary GPU read-write BOs on CSF, see BASE_MEM_GROUP_ID_SHIFT. 0 turns it
- * off. */
-DEBUG_GET_ONCE_NUM_OPTION(kbase_mem_group, "PANVK_G2_MEM_GROUP", 10)
+ * off, -1 is 10 on v15 and off elsewhere: what a group means is up to the SoC's kernel. */
+DEBUG_GET_ONCE_NUM_OPTION(kbase_mem_group, "PANVK_G2_MEM_GROUP", -1)
 /* Memory group requested for dma-buf imports (swapchain images, exportable memory). 0 leaves
  * them in group 0; if kbase refuses the group, the import is retried without it. */
 DEBUG_GET_ONCE_NUM_OPTION(kbase_import_group, "PANVK_G2_IMPORT_GROUP", 0)
@@ -405,6 +405,7 @@ kbase_kmod_query_props(int fd, struct pan_kmod_dev_props *props)
    if (PAN_ARCH_MAJOR(props->gpu_id) >= 10) {
       const uint32_t thread_features = P(RAW_THREAD_FEATURES, 0);
       props->gpu_variant = P(RAW_CORE_FEATURES, 0) & 0xff;
+      props->gpu_features = P(RAW_GPU_FEATURES, 0);
       if (thread_features) {
          props->num_registers_per_core = thread_features & 0x3fffff;
          props->max_tasks_per_core = MAX2(thread_features >> 24, 1);
@@ -551,6 +552,10 @@ kbase_kmod_dev_create(int fd, uint32_t flags, const struct pan_kmod_allocator *a
       pan_kmod_dev_cleanup(&kbase_dev->base);
       goto err_free_dev;
    }
+
+   if (fresh_context)
+      mesa_logi("kbase: UAPI %u.%u, GPU ID %#" PRIx64 " variant %#x, shader cores %#" PRIx64,
+                vc.major, vc.minor, props->gpu_id, props->gpu_variant, props->shader_present);
 
    kbase_dev->next_handle = 1;
    kbase_queue_init(&kbase_dev->queue);
@@ -764,7 +769,9 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
    if (kbase_dev->csf && !exec && !grow && (flags & PAN_KMOD_BO_FLAG_KBASE_SYNC))
       req.in.flags = 0xfull | BASE_MEM_SAME_VA | BASE_MEM_CSF_EVENT;
 
-   const uint64_t group = debug_get_option_kbase_mem_group() & 0xf;
+   const int64_t group_option = debug_get_option_kbase_mem_group();
+   const uint64_t group = group_option >= 0 ? group_option & 0xf
+                          : PAN_ARCH_MAJOR(dev->props.gpu_id) == 15 ? 10 : 0;
    const bool grouped = kbase_dev->csf && !exec && !grow && group &&
                         !(flags & (PAN_KMOD_BO_FLAG_WB_MMAP | PAN_KMOD_BO_FLAG_GPU_UNCACHED |
                                    PAN_KMOD_BO_FLAG_KBASE_SYNC)) &&

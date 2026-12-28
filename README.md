@@ -8,7 +8,7 @@ It is based on [JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk), 
 
 ## Status
 
-Experimental. Tested only on a Xiaomi tablet with XRing O3. Older Mali GPUs are not supported by this project.
+Experimental. Tested only on a Xiaomi tablet with XRing O3. There is a separate, untested build for [XRing O1](#xring-o1-untested). Other Mali GPUs are not supported by this project.
 
 | | Requirement |
 | --- | --- |
@@ -32,6 +32,19 @@ In DroidDeck, choose Preview 2 as the Linux runtime driver and leave the Android
 To go back, select your previous driver in the same place and restart the app or session. In DroidDeck, also restore your MaliBridge and Venus settings.
 
 If a game gets slower, try turning [early depth testing](docs/settings.md) off.
+
+## XRing O1 (untested)
+
+**This build has never run on a real XRing O1 device.** It was only checked on a PC, with a stand-in for the kernel driver that does not draw anything. Expect wrong graphics, crashes, or a device that hangs and restarts. Save your work first.
+
+Download it from [XRing O1 Experimental 1](../../releases/tag/v0.1.0-o1-experimental.1). The steps are the same as above, with these ZIPs:
+
+| Use | ZIP |
+| --- | --- |
+| Android app with a Vulkan driver picker | `PanVK-XRing-O1-Experimental1-Android.zip` |
+| DroidDeck 0.9.0 | `PanVK-XRing-O1-Experimental1-Pair.zip` |
+
+If you try it, please open an [issue](../../issues) with your device, the app or game, what you saw and a log if you have one. "It works" helps too. On XRing O3, use Preview 2.
 
 ## Build
 

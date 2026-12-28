@@ -55,6 +55,7 @@ enum kbase_gpuprop {
    KBASE_GPUPROP_RAW_GPU_ID = 55,
    KBASE_GPUPROP_RAW_THREAD_FEATURES = 59,
    KBASE_GPUPROP_TLS_ALLOC = 84,
+   KBASE_GPUPROP_RAW_GPU_FEATURES = 85,
 };
 
 static inline uint64_t
