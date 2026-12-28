@@ -192,20 +192,21 @@ panvk_image_supports_tiled_block_copies(struct panvk_image *image)
           !panvk_bc_emu_format(phys_dev, image->vk.format);
 }
 
-/* PANVK_G2_AFBC_ZS_LAYERS (default 0: 1 writes less to memory and can take
- * more GPU cycles): compress depth images with several layers, such as
- * shadow map cascades, too. Not those with 24 bits of depth, which copies read as R8G8B8: that has
- * faulted on compressed ones. */
-DEBUG_GET_ONCE_BOOL_OPTION(g2_afbc_zs_layers, "PANVK_G2_AFBC_ZS_LAYERS", false)
+/* PANVK_G2_AFBC_ZS_LAYERS: compress depth images with several layers, such as shadow map cascades,
+ * too. 0 none, 1 all but those with 24 bits of depth, which copies read as R8G8B8: that has faulted
+ * on compressed ones, 2 only 16 bits of depth. Passes that fill large cascades are limited by memory
+ * bandwidth, but other passes have been seen to take more GPU cycles with 1. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_afbc_zs_layers, "PANVK_G2_AFBC_ZS_LAYERS", DETECT_OS_ANDROID ? 0 : 2)
 
 static bool
 g2_afbc_zs_layers(VkFormat format)
 {
    switch (format) {
    case VK_FORMAT_D16_UNORM:
+      return debug_get_option_g2_afbc_zs_layers() != 0;
    case VK_FORMAT_D32_SFLOAT:
    case VK_FORMAT_D32_SFLOAT_S8_UINT:
-      return debug_get_option_g2_afbc_zs_layers();
+      return debug_get_option_g2_afbc_zs_layers() == 1;
    default:
       return false;
    }

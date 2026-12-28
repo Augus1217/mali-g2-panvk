@@ -2,6 +2,12 @@
 
 [English](CHANGELOG.md)
 
+## [0.1.0-preview.2](../../releases/tag/v0.1.0-preview.2) - 2026-12-27
+
+- DroidDeck：Steam 界面滑动更流畅，合成画面的 GPU 工作现在排在界面绘制前面。
+- DroidDeck：Direct3D 11 游戏更快。渲染 pass 之间重叠更多，多层 16 位深度图改为压缩存放，pass 里用不到的附件不再读取。
+- 着色器编译更快。
+
 ## [0.1.0-preview.1](../../releases/tag/v0.1.0-preview.1) - 2026-12-27
 
 首个公开版，用于 Mali-G2-Ultra-NX（Valhall v15）。

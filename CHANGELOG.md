@@ -2,6 +2,12 @@
 
 [简体中文](CHANGELOG.zh-CN.md)
 
+## [0.1.0-preview.2](../../releases/tag/v0.1.0-preview.2) - 2026-12-27
+
+- DroidDeck: scrolling in the Steam interface is smoother. The compositor's GPU work now goes ahead of the interface's.
+- DroidDeck: Direct3D 11 games run faster. Render passes overlap more, layered 16-bit depth images are compressed, and attachments a pass does not use are no longer read.
+- Shaders compile faster.
+
 ## [0.1.0-preview.1](../../releases/tag/v0.1.0-preview.1) - 2026-12-27
 
 First public release, for Mali-G2-Ultra-NX (Valhall v15).

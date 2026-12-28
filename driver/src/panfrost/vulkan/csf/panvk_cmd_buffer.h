@@ -651,6 +651,12 @@ struct g2_track {
     * anything (why, as enum g2_early bits), early_w when a shader wrote memory, early_img for the
     * images vertex shaders read. Buffers it may always have read. */
    bool carry, early_w;
+   /* PANVK_G2_SEC_TRACK: a secondary command buffer that goes on with a render pass keeps the
+    * lists of this structure like a primary with carry set, starting from nothing. sec_ok, once it
+    * has ended: it gave no sync point and waited for none, so what executes it can leave its own
+    * waits pending across it (g2_sec_waits()). sec_no_compute: nor did it use the compute
+    * subqueue. */
+   bool sec, sec_ok, sec_no_compute;
    uint8_t early_all;
    uint32_t open;
    struct g2_ranges early_img;

@@ -9,17 +9,14 @@
  * When the number of elements is over a threshold (max_sparse), the dense mode
  * is used, and the nodearray is simply a container for an array.
  *
- * In sparse mode, the array has elements with a 24-bit node index and a value.
- * The nodes are always sorted, so that a binary search can be used to find
- * elements. Nonexistent elements are treated as zero.
+ * In sparse mode, the array has elements with a node index and a value, in no
+ * particular order. A node may appear more than once, and then its value is all
+ * of them ORed together. Nonexistent elements are treated as zero.
+ *
+ * Adding an element is therefore an append, which matters as the interference
+ * graph of a large shader has a million of them.
  *
  * Function names follow ARM instruction names: orr does *elem |= value.
- *
- * Although it's probably already fast enough, the datastructure could be sped
- * up a lot, especially when NEON is available, by making the sparse mode store
- * sixteen adjacent values, so that adding new keys also allocates nearby keys,
- * and to allow for vectorising iteration, as can be done when in the dense
- * mode.
  */
 
 #ifndef __BIFROST_NODEARRAY_H
@@ -106,100 +103,24 @@ nodearray_sparse_value(const nodearray_sparse *elem)
    return *elem & NODEARRAY_MAX_VALUE;
 }
 
-static inline unsigned
-nodearray_sparse_search(const nodearray *a, nodearray_sparse key,
-                        nodearray_sparse **elem)
-{
-   assert(nodearray_is_sparse(a) && a->size);
-
-   nodearray_sparse *data = a->sparse;
-
-   /* Encode the key using the highest possible value, so that the
-    * matching node must be encoded lower than this
-    */
-   nodearray_sparse skey = nodearray_encode(key, NODEARRAY_MAX_VALUE);
-
-   unsigned left = 0;
-   unsigned right = a->size - 1;
-
-   if (data[right] <= skey)
-      left = right;
-
-   while (left != right) {
-      /* No need to worry about overflow, we couldn't have more than
-       * 2^24 elements */
-      unsigned probe = (left + right + 1) / 2;
-
-      if (data[probe] > skey)
-         right = probe - 1;
-      else
-         left = probe;
-   }
-
-   *elem = data + left;
-   return left;
-}
-
 static inline void
 nodearray_orr(nodearray *a, unsigned key, nodearray_value value,
               unsigned max_sparse, unsigned max)
 {
-   assert(key < (1 << 24));
    assert(key < max);
 
    if (!value)
       return;
 
    if (nodearray_is_sparse(a)) {
-      unsigned size = a->size;
-      unsigned left = 0;
-
-      if (size) {
-         /* First, binary search for key */
-         nodearray_sparse *elem;
-         left = nodearray_sparse_search(a, key, &elem);
-
-         if (nodearray_sparse_key(elem) == key) {
-            *elem |= value;
-            return;
+      if (a->size < max_sparse && (a->size + 1) < max / 4) {
+         if (a->size == a->sparse_capacity) {
+            a->sparse_capacity = MIN2(MAX2(a->sparse_capacity * 2, 32), max / 4);
+            a->sparse = (nodearray_sparse *)realloc(
+               a->sparse, a->sparse_capacity * sizeof(nodearray_sparse));
          }
 
-         /* We insert before `left`, so increment it if it's
-          * out of order */
-         if (nodearray_sparse_key(elem) < key)
-            ++left;
-      }
-
-      if (size < max_sparse && (size + 1) < max / 4) {
-         /* We didn't find it, but we know where to insert it. */
-
-         nodearray_sparse *data = a->sparse;
-         nodearray_sparse *data_move = data + left;
-
-         bool realloc = (++a->size) > a->sparse_capacity;
-
-         if (realloc) {
-            a->sparse_capacity =
-               MIN2(MAX2(a->sparse_capacity * 2, 64), max / 4);
-
-            a->sparse = (nodearray_sparse *)malloc(a->sparse_capacity *
-                                                   sizeof(nodearray_sparse));
-
-            if (left)
-               memcpy(a->sparse, data, left * sizeof(nodearray_sparse));
-         }
-
-         nodearray_sparse *elem = a->sparse + left;
-
-         if (left != size)
-            memmove(elem + 1, data_move,
-                    (size - left) * sizeof(nodearray_sparse));
-
-         *elem = nodearray_encode(key, value);
-
-         if (realloc)
-            free(data);
-
+         a->sparse[a->size++] = nodearray_encode(key, value);
          return;
       }
 
@@ -211,20 +132,38 @@ nodearray_orr(nodearray *a, unsigned key, nodearray_value value,
       a->size = max;
       a->sparse_capacity = ~0U;
 
-      nodearray_value *data = a->dense;
-
       nodearray_sparse_foreach(&old, x) {
-         unsigned key = nodearray_sparse_key(x);
-         nodearray_value value = nodearray_sparse_value(x);
-
-         assert(key < max);
-         data[key] = value;
+         assert(nodearray_sparse_key(x) < max);
+         a->dense[nodearray_sparse_key(x)] |= nodearray_sparse_value(x);
       }
 
       free(old.sparse);
    }
 
    a->dense[key] |= value;
+}
+
+/* Zero an element and return what it was */
+static inline nodearray_value
+nodearray_clear(nodearray *a, unsigned key)
+{
+   nodearray_value value = 0;
+
+   if (nodearray_is_sparse(a)) {
+      for (unsigned i = 0; i < a->size;) {
+         if (nodearray_sparse_key(&a->sparse[i]) == key) {
+            value |= nodearray_sparse_value(&a->sparse[i]);
+            a->sparse[i] = a->sparse[--a->size];
+         } else {
+            ++i;
+         }
+      }
+   } else {
+      value = a->dense[key];
+      a->dense[key] = 0;
+   }
+
+   return value;
 }
 
 #ifdef __cplusplus

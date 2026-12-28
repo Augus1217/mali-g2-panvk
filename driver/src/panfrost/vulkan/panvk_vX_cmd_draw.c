@@ -636,6 +636,47 @@ g2_price_att_apply(struct panvk_rendering_state *render, uint32_t color_count)
 }
 #endif
 
+#if PAN_ARCH >= 10
+/* PANVK_G2_LOAD_NONE: leave out the load of attachments that are bound but asked for neither before
+ * nor after the pass. D3D11 translation binds render targets like that when no draw uses them. */
+DEBUG_GET_ONCE_BOOL_OPTION(g2_load_none, "PANVK_G2_LOAD_NONE", !DETECT_OS_ANDROID)
+
+static bool
+attachment_is_unloaded(const VkRenderingAttachmentInfo *att)
+{
+   return att && att->imageView != VK_NULL_HANDLE &&
+          (att->loadOp == VK_ATTACHMENT_LOAD_OP_NONE ||
+           att->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE) &&
+          att->storeOp == VK_ATTACHMENT_STORE_OP_NONE &&
+          att->resolveMode == VK_RESOLVE_MODE_NONE;
+}
+
+static void
+find_unloaded_attachments(struct panvk_rendering_state *render, const VkRenderingInfo *info,
+                          const VkRenderingAttachmentInfo *z_att,
+                          const VkRenderingAttachmentInfo *s_att)
+{
+   const struct pan_fb_store *store = &render->fb.store;
+
+   /* The other parts of a split pass need what this one was given. */
+   if (info->flags & (VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT))
+      return;
+
+   for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
+      if (attachment_is_unloaded(&info->pColorAttachments[i]) && !store->rts[i].store)
+         render->fb.unloaded_rts |= BITFIELD_BIT(i);
+   }
+
+   /* A combined depth/stencil image is written as a whole, and then needs both. */
+   const bool stores_both = store->zs.store && util_format_is_depth_and_stencil(store->zs.iview->format);
+
+   if (attachment_is_unloaded(z_att) && !store->zs.store)
+      render->fb.unloaded_zs |= VK_IMAGE_ASPECT_DEPTH_BIT;
+   if (attachment_is_unloaded(s_att) && !store->s.store && !stores_both)
+      render->fb.unloaded_zs |= VK_IMAGE_ASPECT_STENCIL_BIT;
+}
+#endif
+
 void
 panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
                                       const VkRenderingInfo *pRenderingInfo)
@@ -763,6 +804,11 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
    GENX(pan_fb_fold_resolve_into_store)(&render->fb.layout,
                                         &render->fb.resolve,
                                         &render->fb.store);
+
+#if PAN_ARCH >= 10
+   if (debug_get_option_g2_load_none())
+      find_unloaded_attachments(render, pRenderingInfo, z_att, s_att);
+#endif
 
    const bool has_partial_tiles =
       pan_fb_has_partial_tiles(&render->fb.layout);

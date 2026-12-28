@@ -1010,10 +1010,6 @@ typedef struct bi_block {
    /* whether this is a loop exit point that needs branch reconvergence */
    bool needs_reconvergence_on_exit;
 
-   /* Per 32-bit word live masks for the block indexed by node */
-   uint8_t *live_in;
-   uint8_t *live_out;
-
    /* Scalar liveness indexed by SSA index */
    BITSET_WORD *ssa_live_in;
    BITSET_WORD *ssa_live_out;
@@ -1478,6 +1474,10 @@ typedef struct {
     * many allocation attempts and set g2_lcra_gave_up. */
    unsigned g2_ssa_slack;
    unsigned g2_lcra_cap;
+
+   /* Give up as well with more spill and fill instructions than this: the caller has a
+    * better result already. */
+   unsigned g2_max_spills_fills;
    bool g2_lcra_gave_up;
    /* The last register allocation only worked without trying to coalesce moves */
    bool g2_ra_plain;
@@ -1877,7 +1877,7 @@ bool bi_opt_constant_fold(bi_context *ctx);
 /* Liveness */
 
 void bi_compute_liveness_ssa(bi_context *ctx);
-void bi_liveness_ins_update_ssa(BITSET_WORD *live, const bi_instr *ins);
+signed bi_liveness_ins_update_ssa(BITSET_WORD *live, const bi_instr *ins);
 
 unsigned bi_calc_register_demand(bi_context *ctx);
 

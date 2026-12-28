@@ -169,6 +169,9 @@ struct spill_ctx {
    /* Local IPs of next-use */
    dist_t *next_uses;
 
+   /* For calculate_local_next_use(), DIST_INFINITY in between */
+   dist_t *local_next_uses;
+
    /* Current local IP relative to the start of the block */
    uint32_t ip;
 
@@ -721,11 +724,11 @@ calculate_local_next_use(struct spill_ctx *ctx, struct util_dynarray *out)
 
    *out = UTIL_DYNARRAY_INIT;
 
-   struct next_uses nu;
-   init_next_uses(&nu, NULL);
+   dist_t *next = ctx->local_next_uses;
 
    foreach_next_use(&sb->next_use_out, i, dist) {
-      set_next_use(&nu, i, dist_sum(ip, dist));
+      assert(i < ctx->spill_max);
+      next[i] = dist_sum(ip, dist);
    }
 
    bi_foreach_instr_in_block_rev(ctx->block, I) {
@@ -734,22 +737,33 @@ calculate_local_next_use(struct spill_ctx *ctx, struct util_dynarray *out)
       if (I->op != BI_OPCODE_PHI) {
          bi_foreach_ssa_dest_rev(I, d) {
             unsigned v = I->dest[d].value;
-            dist_t next_dist = search_next_uses(&nu, v);
+            assert(v < ctx->spill_max);
+            dist_t next_dist = next[v];
             util_dynarray_append(out, next_dist);
          }
 
          bi_foreach_ssa_src(I, s) {
             unsigned v = I->src[s].value;
-            dist_t next_dist = search_next_uses(&nu, v);
+            assert(v < ctx->spill_max);
+            dist_t next_dist = next[v];
             util_dynarray_append(out, next_dist);
             assert((next_dist == DIST_INFINITY) == I->src[s].kill_ssa);
-            set_next_use(&nu, v, ip);
+            next[v] = ip;
          }
       }
    }
 
    assert(ip == 0 && "cycle counting is consistent");
-   destroy_next_uses(&nu);
+
+   foreach_next_use(&sb->next_use_out, i, dist)
+      next[i] = DIST_INFINITY;
+
+   bi_foreach_instr_in_block(ctx->block, I) {
+      if (I->op != BI_OPCODE_PHI) {
+         bi_foreach_ssa_src(I, s)
+            next[I->src[s].value] = DIST_INFINITY;
+      }
+   }
 }
 
 /*
@@ -1564,6 +1578,9 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
    const uint32_t n = ctx->ssa_alloc;
    ctx->ssa_alloc *= 2;
 
+   dist_t *local_next_uses = ralloc_array(memctx, dist_t, ctx->ssa_alloc);
+   memset(local_next_uses, 0xff, ctx->ssa_alloc * sizeof(dist_t));
+
    /* we may need to allocate some temporaries for spilling PHIs, hence the max_temps */
    BITSET_WORD *W = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
    BITSET_WORD *S = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
@@ -1594,6 +1611,7 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
          .n_alloc = n,
          .remat = remat,
          .next_uses = next_uses,
+         .local_next_uses = local_next_uses,
          .block = block,
          .blocks = blocks,
          .k = k,

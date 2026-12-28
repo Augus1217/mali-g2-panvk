@@ -43,6 +43,44 @@ g2_ranges_find(const struct g2_ranges *r, uint64_t pos)
    return a;
 }
 
+/* Puts [lo, hi), which touches none of them and belongs before k, into a full set by closing the
+ * smallest gap there is. Returns the range that holds it. */
+static inline uint32_t
+g2_ranges_squeeze(struct g2_ranges *r, uint32_t k, uint64_t lo, uint64_t hi)
+{
+   const uint32_t n = r->count;
+   uint64_t best = UINT64_MAX;
+   uint32_t at = 0;
+
+   for (uint32_t i = 1; i < n; i++) {
+      const uint64_t gap = r->r[i].lo - r->r[i - 1].hi;
+
+      if (i != k && gap < best) {
+         best = gap;
+         at = i;
+      }
+   }
+   if (k && lo - r->r[k - 1].hi <= best && (k == n || lo - r->r[k - 1].hi <= r->r[k].lo - hi)) {
+      r->r[k - 1].hi = hi;
+      return k - 1;
+   }
+   if (k < n && r->r[k].lo - hi <= best) {
+      r->r[k].lo = lo;
+      return k;
+   }
+
+   r->r[at - 1].hi = r->r[at].hi;
+   if (at < k) {
+      memmove(&r->r[at], &r->r[at + 1], (k - at - 1) * sizeof(r->r[0]));
+      k--;
+   } else {
+      memmove(&r->r[k + 1], &r->r[k], (at - k) * sizeof(r->r[0]));
+   }
+   r->r[k].lo = lo;
+   r->r[k].hi = hi;
+   return k;
+}
+
 static inline void
 g2_ranges_add(struct g2_ranges *r, uint64_t lo, uint64_t hi)
 {
@@ -86,6 +124,8 @@ g2_ranges_add(struct g2_ranges *r, uint64_t lo, uint64_t hi)
          r->count++;
          r->r[k].lo = lo;
          r->r[k].hi = hi;
+      } else if (!DETECT_OS_ANDROID) {
+         k = g2_ranges_squeeze(r, k, lo, hi);
       } else if (k == r->count || (k && hi - r->r[k - 1].hi < r->r[k].lo - lo)) {
          /* Full: cover the gap to the nearer neighbour as well. */
          r->r[--k].hi = hi;
@@ -559,6 +599,69 @@ static inline bool
 g2_track_aliased(struct panvk_device *dev)
 {
    return p_atomic_read(&dev->g2_sparse_buffer_seen) || p_atomic_read(&dev->g2_host_imports) > 1;
+}
+
+/* PANVK_G2_SEC_TRACK: whether the vertex/tiler work of a secondary command buffer has to wait for
+ * what slot x of t lists, work before barriers that left the wait pending. Its draws were listed as those of a primary that go
+ * ahead of earlier command buffers are (g2_track_early(), g2_track_early_reads()). */
+static inline enum panvk_g2_track_why
+g2_track_sec_needs(struct panvk_device *dev, struct g2_track *t, const struct g2_track *sec,
+                   uint32_t x, unsigned opts)
+{
+   struct g2_ranges *w = &t->w[x][0];
+
+   if (sec->early_w)
+      return PANVK_G2_TRACK_VS_WRITE;
+   if (sec->early_all)
+      return PANVK_G2_TRACK_SHADER;
+   if (g2_ranges_empty(w))
+      return PANVK_G2_TRACK_NONE;
+   if (w->all || g2_track_aliased(dev))
+      return PANVK_G2_TRACK_UNKNOWN;
+   if (g2_ranges_overlap(w, &sec->early_img))
+      return PANVK_G2_TRACK_TEX;
+   if (sec->early_r_all)
+      return g2_ranges_hit_bufs(dev, w, 0) ? PANVK_G2_TRACK_SHADER : PANVK_G2_TRACK_NONE;
+   if (sec->early_global && g2_ranges_hit_bufs(dev, w, (opts & 128) ? 1 : 0))
+      return PANVK_G2_TRACK_SHADER;
+   return g2_ranges_overlap(w, &sec->early_r) ? PANVK_G2_TRACK_VS_READ : PANVK_G2_TRACK_NONE;
+}
+
+/* What the vertex/tiler work of a secondary did ahead of waits the primary leaves to its
+ * submission. */
+static inline void
+g2_track_sec_early(struct g2_track *t, const struct g2_track *sec, unsigned opts)
+{
+   t->early_all |= sec->early_all;
+   t->early_w |= sec->early_w;
+   g2_ranges_merge(&t->early_img, &sec->early_img);
+   if (!(opts & 1024))
+      return;
+   t->early_global |= sec->early_global;
+   t->early_r_all |= sec->early_r_all;
+   if (!t->early_r_all)
+      g2_ranges_merge(&t->early_r, &sec->early_r);
+}
+
+/* What the fragment work of a secondary touched. The attachments were listed when the render pass
+ * began. compute: the lists for the compute subqueue, too. */
+static inline void
+g2_track_sec_merge(struct g2_track *t, const struct g2_track *sec, bool compute)
+{
+   const uint32_t f = PANVK_SUBQUEUE_FRAGMENT;
+
+   g2_ranges_merge(&t->w[f][1], &sec->w[f][1]);
+   g2_ranges_merge(&t->a[f][1], &sec->a[f][1]);
+   if (!compute) {
+      t->cw[1].all = t->ca[1].all = t->vr[1].all = true;
+      return;
+   }
+   g2_ranges_merge(&t->cw[1], &sec->cw[1]);
+   g2_ranges_merge(&t->ca[1], &sec->ca[1]);
+   g2_ranges_merge(&t->cv[1], &sec->cv[1]);
+   g2_ranges_merge(&t->cp[1], &sec->cp[1]);
+   g2_ranges_merge(&t->vr[1], &sec->vr[1]);
+   t->ci_unknown[1] |= sec->ci_unknown[1];
 }
 
 /* Bit 11: the compute subqueue waits for the fragment work in [0]. */

@@ -37,6 +37,9 @@ struct repair_ctx {
 
    /* Information on blocks indexed in source order */
    struct repair_block *blocks;
+
+   /* The definitions are allocated here */
+   linear_ctx *values;
 };
 
 static inline struct repair_block *
@@ -58,9 +61,9 @@ record_write(struct repair_ctx *ctx, bi_block *block, unsigned node,
    val.neg = false;
    val.abs = false;
 
-   struct hash_table_u64 *defs = repair_block(ctx, block)->defs;
-   _mesa_hash_table_u64_insert(defs, node,
-                               ralloc_memdup(defs, &val, sizeof(val)));
+   bi_index *copy = linear_alloc(ctx->values, bi_index);
+   *copy = val;
+   _mesa_hash_table_u64_insert(repair_block(ctx, block)->defs, node, copy);
 }
 
 static void add_phi_operands(struct repair_ctx *ctx, bi_block *block,
@@ -174,9 +177,12 @@ static void
 bi_opt_trivial_phi(bi_context *ctx)
 {
    bi_index *remap = calloc(ctx->ssa_alloc, sizeof(*remap));
-   for (;;) {
+
+   /* The round in which the phi was removed, 0 if it is still there */
+   unsigned *removed = calloc(ctx->ssa_alloc, sizeof(*removed));
+
+   for (unsigned round = 1;; ++round) {
       bool progress = false;
-      memset(remap, 0, ctx->ssa_alloc * sizeof(*remap));
 
       bi_foreach_block(ctx, block) {
          bi_foreach_phi_in_block_safe(block, phi) {
@@ -186,7 +192,7 @@ bi_opt_trivial_phi(bi_context *ctx)
             bi_foreach_src(phi, s) {
                const bi_index src = phi->src[s];
                /* TODO: Handle cycles faster */
-               if (bi_is_ssa(src) && !bi_is_null(remap[src.value])) {
+               if (bi_is_ssa(src) && removed[src.value] == round) {
                   all_same = false;
                   break;
                }
@@ -218,6 +224,7 @@ bi_opt_trivial_phi(bi_context *ctx)
              */
             if (all_same && same.type == BI_INDEX_NORMAL) {
                remap[phi->dest[0].value] = same;
+               removed[phi->dest[0].value] = round;
                bi_remove_instruction(phi);
                progress = true;
             }
@@ -227,15 +234,29 @@ bi_opt_trivial_phi(bi_context *ctx)
       if (!progress)
          break;
 
-      bi_foreach_instr_global(ctx, I) {
-         bi_foreach_ssa_src(I, s) {
-            if (!bi_is_null(remap[I->src[s].value])) {
-               bi_replace_src(I, s, remap[I->src[s].value]);
+      /* The next round only looks at phis */
+      bi_foreach_block(ctx, block) {
+         bi_foreach_phi_in_block(block, phi) {
+            bi_foreach_ssa_src(phi, s) {
+               if (removed[phi->src[s].value] == round)
+                  bi_replace_src(phi, s, remap[phi->src[s].value]);
             }
          }
       }
    }
 
+   /* What a phi was replaced with may have gone in a later round */
+   bi_foreach_instr_global(ctx, I) {
+      if (I->op == BI_OPCODE_PHI)
+         continue;
+
+      bi_foreach_ssa_src(I, s) {
+         while (removed[I->src[s].value])
+            bi_replace_src(I, s, remap[I->src[s].value]);
+      }
+   }
+
+   free(removed);
    free(remap);
 }
 
@@ -244,6 +265,7 @@ bi_repair_ssa(bi_context *ctx)
 {
    struct repair_block *blocks =
       rzalloc_array(NULL, struct repair_block, ctx->num_blocks);
+   linear_ctx *values = linear_context(blocks);
 
    bi_foreach_block(ctx, block) {
       struct repair_block *rb = &blocks[block->index];
@@ -257,6 +279,7 @@ bi_repair_ssa(bi_context *ctx)
          .shader = ctx,
          .n = n,
          .blocks = blocks,
+         .values = values,
       };
 
       bi_foreach_instr_in_block(block, I) {
@@ -321,6 +344,7 @@ bi_repair_ssa(bi_context *ctx)
                .shader = ctx,
                .n = n,
                .blocks = blocks,
+               .values = values,
             };
 
             bi_replace_src(phi, s,

@@ -38,7 +38,9 @@
  * presents to a swapchain and asks for no priority gets low. kbase takes turns among groups of one priority
  * every 100 ms, so a game that keeps the GPU busy two frames ahead can hold up the compositor's short
  * work, and with it the picture. OpenGL programs on zink also enable swapchains when they
- * have none (Xwayland), so they stay where they are. */
+ * have none, so they stay where they are, above the games: they draw overlays and menus.
+ * A display server gets high, because its short copies have to make the next refresh even when an
+ * OpenGL program next to it is drawing. */
 #if DETECT_OS_ANDROID
 #define GROUP_PRIORITY_DEFAULT -1
 #else
@@ -724,6 +726,20 @@ presents_for_itself(const struct panvk_device *dev)
    return dev->vk.enabled_extensions.KHR_swapchain && !(engine && strstr(engine, "zink"));
 }
 
+/* A program that shows other programs' buffers: it imports images from outside Vulkan and has no
+ * swapchain of its own (gamescope, wlroots), or it is Xwayland, which goes through zink. */
+static bool
+is_display_server(const struct panvk_device *dev)
+{
+   const struct vk_device_extension_table *ext = &dev->vk.enabled_extensions;
+   const struct vk_app_info *app = &dev->vk.physical->instance->app_info;
+
+   if (app->engine_name && strstr(app->engine_name, "zink"))
+      return app->app_name && !strcmp(app->app_name, "Xwayland");
+   return !ext->KHR_swapchain && ext->EXT_external_memory_dma_buf &&
+          ext->EXT_image_drm_format_modifier && ext->EXT_queue_family_foreign;
+}
+
 static VkResult
 create_group(struct panvk_gpu_queue *queue,
              enum drm_panthor_group_priority group_priority, bool asked,
@@ -767,12 +783,20 @@ create_group(struct panvk_gpu_queue *queue,
          [PANTHOR_GROUP_PRIORITY_REALTIME] = PAN_KMOD_KBASE_CSF_PRIORITY_REALTIME,
       };
       const int64_t prio_override = debug_get_option_kbase_group_priority();
+      const bool raise = prio_override == 3 && !asked && is_display_server(dev);
       if (prio_override == 3 && !asked && presents_for_itself(dev))
          group_priority = PANTHOR_GROUP_PRIORITY_LOW;
-      queue->kbase_group = pan_kmod_kbase_csf_group_create(
-         dev->kmod.dev, PANVK_SUBQUEUE_COUNT, phys_dev->compute_core_mask,
-         phys_dev->fragment_core_mask, max_compute_cores, max_fragment_cores,
-         prio_override >= 0 && prio_override <= 2 ? prio_override : kbase_prio[group_priority]);
+      /* The kernel may refuse high, so try it first and then go on as usual. */
+      if (raise)
+         queue->kbase_group = pan_kmod_kbase_csf_group_create(
+            dev->kmod.dev, PANVK_SUBQUEUE_COUNT, phys_dev->compute_core_mask,
+            phys_dev->fragment_core_mask, max_compute_cores, max_fragment_cores,
+            PAN_KMOD_KBASE_CSF_PRIORITY_HIGH);
+      if (!queue->kbase_group)
+         queue->kbase_group = pan_kmod_kbase_csf_group_create(
+            dev->kmod.dev, PANVK_SUBQUEUE_COUNT, phys_dev->compute_core_mask,
+            phys_dev->fragment_core_mask, max_compute_cores, max_fragment_cores,
+            prio_override >= 0 && prio_override <= 2 ? prio_override : kbase_prio[group_priority]);
       if (!queue->kbase_group)
          return panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
                              "Failed to create a scheduling group");

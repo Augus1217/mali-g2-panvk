@@ -2148,6 +2148,8 @@ g2_mem_use_add(struct panvk_g2_mem_info *m, uint32_t set_layout_count,
       }
       if (m->count < PANVK_G2_MEM_USES && bl->desc_count <= 8 && bl->desc_idx <= UINT16_MAX &&
           (dyn || bl->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+           bl->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+           bl->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
            bl->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)) {
          m->use[m->count++] = (struct panvk_g2_mem_use){
             .set = set, .dyn = dyn, .write = write,
@@ -2158,6 +2160,43 @@ g2_mem_use_add(struct panvk_g2_mem_info *m, uint32_t set_layout_count,
    }
    m->unknown_r = true;
    m->unknown_w |= write;
+}
+
+/* PANVK_G2_VT_TRACK bit 16: a texel buffer that is read. Its descriptor is that of a buffer. */
+static void
+g2_mem_texel_add(struct panvk_g2_mem_info *m, uint32_t set_layout_count,
+                 struct vk_descriptor_set_layout *const *set_layouts, nir_tex_instr *tex)
+{
+   const int src = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   nir_deref_instr *d = src >= 0 ? nir_src_as_deref(tex->src[src].src) : NULL;
+   nir_variable *var = d ? nir_deref_instr_get_variable(d) : NULL;
+
+   if (var && (panvk_per_arch(g2_vt_track)() & 65536))
+      g2_mem_use_add(m, set_layout_count, set_layouts, var->data.descriptor_set,
+                     var->data.binding, false);
+   else
+      m->unknown_r = true;
+}
+
+/* The same for a storage texel buffer. False: it is none, or not listed. */
+static bool
+g2_mem_stexel_add(struct panvk_g2_mem_info *m, uint32_t set_layout_count,
+                  struct vk_descriptor_set_layout *const *set_layouts, nir_intrinsic_instr *intr,
+                  bool write)
+{
+   if (!strstr(nir_intrinsic_infos[intr->intrinsic].name, "deref") ||
+       !(panvk_per_arch(g2_vt_track)() & 65536))
+      return false;
+
+   nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+   nir_variable *var = d ? nir_deref_instr_get_variable(d) : NULL;
+
+   if (!var || !glsl_type_is_image(glsl_without_array(var->type)) ||
+       glsl_get_sampler_dim(glsl_without_array(var->type)) != GLSL_SAMPLER_DIM_BUF)
+      return false;
+   g2_mem_use_add(m, set_layout_count, set_layouts, var->data.descriptor_set, var->data.binding,
+                  write);
+   return true;
 }
 
 /* A storage image a compute shader names in one way or another. False: not listed. */
@@ -2273,8 +2312,8 @@ g2_mem_image_add(struct panvk_g2_mem_info *m, uint32_t set_layout_count,
 
 /* Which buffers the shader reads and writes, before descriptors and memory derefs are lowered.
  * Every buffer it has an index of counts as read. A store whose buffer can't be told writes all
- * the storage buffers the shader has. Image stores and texel buffers count as unknown, but for the
- * storage images of compute shaders, which are listed. */
+ * the storage buffers the shader has. Image stores count as unknown, but for the storage images of
+ * compute shaders, which are listed, and so do texel buffers without PANVK_G2_VT_TRACK bit 16. */
 static void
 g2_collect_mem_uses(nir_shader *nir, uint32_t set_layout_count,
                     struct vk_descriptor_set_layout *const *set_layouts,
@@ -2292,8 +2331,11 @@ g2_collect_mem_uses(nir_shader *nir, uint32_t set_layout_count,
                if (instr->type == nir_instr_type_tex) {
                   nir_tex_instr *tex = nir_instr_as_tex(instr);
 
-                  if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
-                     m->unknown_r = true;
+                  if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
+                     if (pass == 0)
+                        g2_mem_texel_add(m, set_layout_count, set_layouts, tex);
+                     continue;
+                  }
                   if (pass == 0 && !img_unknown) {
                      g2_mem_image_add(m, set_layout_count, set_layouts, tex);
                      img_unknown = m->img_unknown;
@@ -2322,6 +2364,8 @@ g2_collect_mem_uses(nir_shader *nir, uint32_t set_layout_count,
                const bool store = strstr(name, "store") || strstr(name, "atomic");
 
                if (strstr(name, "image")) {
+                  if (g2_mem_stexel_add(m, set_layout_count, set_layouts, intr, store))
+                     continue;
                   if (compute && g2_mem_simage_add(m, set_layout_count, set_layouts, intr, store))
                      continue;
                   img_unknown = true;

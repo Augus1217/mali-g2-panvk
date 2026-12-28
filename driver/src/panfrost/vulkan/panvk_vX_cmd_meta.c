@@ -551,6 +551,7 @@ panvk_per_arch(CmdClearAttachments)(VkCommandBuffer commandBuffer,
 
          render->fb.load.rts[a].in_bounds_load = PAN_FB_LOAD_CLEAR;
          render->fb.load.rts[a].always = true;
+         render->fb.unloaded_rts &= ~BITFIELD_BIT(a);
          for (unsigned c = 0; c < 4; c++)
             render->fb.load.rts[a].clear.color.ui[c] = att->clearValue.color.uint32[c];
          panvk_g2_rec_stat(PANVK_G2_REC_CLEAR_MERGED);

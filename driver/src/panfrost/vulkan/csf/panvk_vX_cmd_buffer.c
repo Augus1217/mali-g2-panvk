@@ -114,6 +114,40 @@ emit_tls(struct panvk_cmd_buffer *cmdbuf)
 
 #if PAN_ARCH == 15
 static void g2_sbw_drain(struct panvk_cmd_buffer *cmdbuf);
+static void g2_track_check_compute(struct panvk_cmd_buffer *cmdbuf);
+
+/* PANVK_G2_SEC_TRACK, needs bits 1 and 6 of PANVK_G2_VT_TRACK. Bit 0: a secondary command buffer
+ * with the draws of a render pass lists what they touch, and vkCmdExecuteCommands makes its
+ * vertex/tiler work wait only when that is something the work before wrote, the way single draws
+ * do. D3D11 translation records every pass like that. Without it a secondary waits for everything
+ * before it, and what comes after takes it to have written anything. Bit 1: what its fragment
+ * work touched is known to the compute subqueue as well. Bit 2: never wait, wrong, as a check of
+ * tests only. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_sec_track, "PANVK_G2_SEC_TRACK", DETECT_OS_ANDROID ? 0 : 3)
+
+/* Whether whoever executes this secondary may leave its own waits pending across it: it used no
+ * sync point and no token. */
+static void
+g2_sec_end(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct g2_track *t = &cmdbuf->state.g2_track;
+   const __typeof__(cmdbuf->state.g2_sbw) *sbw = &cmdbuf->state.g2_sbw;
+   bool ok = !cmdbuf->state.uses_poly_heap &&
+             !cmdbuf->state.gfx.render.invalidate_inherited_ctx &&
+             !cmdbuf->state.cond_render.inherited &&
+             !sbw->poly_out;
+
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      ok &= !cmdbuf->state.cs[i].relative_sync_point && !cmdbuf->state.g2_lazy.mask[i];
+      for (uint32_t j = 0; j < PANVK_SUBQUEUE_COUNT; j++)
+         ok &= !sbw->out[i][j] && !sbw->tok_point[i][j] && !sbw->covered[i][j];
+   }
+   t->sec_ok = ok;
+   /* Time stamps say that they touch nothing a shader can. */
+   g2_track_check_compute(cmdbuf);
+   t->sec_no_compute =
+      cs_is_empty(&cmdbuf->state.cs[PANVK_SUBQUEUE_COMPUTE].builder);
+}
 #endif
 
 /**
@@ -408,6 +442,8 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
       /* From here on whoever asks for a builder adds nothing that depends on memory. */
       cmdbuf->state.g2_lazy.suppress = true;
    }
+   if (cmdbuf->state.g2_track.sec)
+      g2_sec_end(cmdbuf);
 #endif
    flush_sync_points(cmdbuf);
 
@@ -565,7 +601,10 @@ panvk_per_arch(g2_vt_follow_buffers)(void)
  * not known of what it touches.
  * Bit 15: a null image descriptor touches no memory, and the descriptors of small partially bound
  * bindings are null until written. Without it an array of mip levels with unused elements counts
- * as unknown memory, and what follows the dispatch waits for it. Default off Android. */
+ * as unknown memory, and what follows the dispatch waits for it. Default off Android.
+ * Bit 16: texel buffers, uniform and storage, are listed like the other buffers of a shader.
+ * Without it a shader with one may touch anything. D3D11 typed buffers are texel buffers. Default
+ * off Android. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_vt_track, "PANVK_G2_VT_TRACK", -1)
 
 unsigned
@@ -579,7 +618,7 @@ panvk_per_arch(g2_vt_track)(void)
       const bool set = v >= 0;
       /* 2274 = bits 1, 5, 6, 7, 11. */
       if (!set)
-         v = DETECT_OS_ANDROID ? 2274 : 2274 | 4096 | 32768;
+         v = DETECT_OS_ANDROID ? 2274 : 2274 | 4096 | 32768 | 65536;
       mesa_logi("panvk g2: vt.track=%d (%s)", v, set ? "set" : "default");
       p_atomic_set(&value, v);
    }
@@ -3958,16 +3997,26 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
       (panvk_per_arch(g2_vt_track)() & (2 | 64)) == (2 | 64) && debug_get_option_g2_barrier_sb() &&
       cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
       pan_kmod_kbase_is_csf(to_panvk_device(cmdbuf->vk.base.device)->kmod.dev);
-   if (!(panvk_per_arch(g2_vt_track)() & 4) && !g2_carry) {
+   const bool g2_sec =
+      (debug_get_option_g2_sec_track() & 1) &&
+      (panvk_per_arch(g2_vt_track)() & (2 | 64)) == (2 | 64) && debug_get_option_g2_barrier_sb() &&
+      cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
+      (cmdbuf->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) &&
+      pan_kmod_kbase_is_csf(to_panvk_device(cmdbuf->vk.base.device)->kmod.dev);
+   if (!(panvk_per_arch(g2_vt_track)() & 4) && !g2_carry && !g2_sec) {
       g2_track_unknown(&cmdbuf->state.g2_track, PANVK_SUBQUEUE_FRAGMENT);
       g2_track_unknown(&cmdbuf->state.g2_track, PANVK_SUBQUEUE_COMPUTE);
    }
    /* Bit 11: barriers make the compute subqueue wait for fragment work of earlier command buffers
     * too, whatever bit 6 does for the vertex/tiler subqueue. */
    cmdbuf->state.g2_track.cw[1].all = cmdbuf->state.g2_track.ca[1].all =
-      !(panvk_per_arch(g2_vt_track)() & 4);
-   cmdbuf->state.g2_track.vt_wrote = cmdbuf->state.g2_track.vt_open = true;
-   cmdbuf->state.g2_track.vr[1].all = true;
+      !(panvk_per_arch(g2_vt_track)() & 4) && !g2_sec;
+   cmdbuf->state.g2_track.vt_wrote = !g2_sec;
+   cmdbuf->state.g2_track.vt_open = true;
+   cmdbuf->state.g2_track.vr[1].all = !g2_sec;
+   cmdbuf->state.g2_track.sec = g2_sec;
+   /* All of it is in a render pass of the primary. */
+   cmdbuf->state.g2_lazy.in_render = g2_sec;
    g2_cc_unknown(cmdbuf);
    /* Earlier command buffers may have left it to this one. */
    cmdbuf->state.g2_inv_owed = g2_inv_lazy_mask();
@@ -4004,7 +4053,8 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
    cmdbuf->state.g2_track.compute_pos = panvk_per_arch(g2_compute_pos)(cmdbuf);
    cmdbuf->state.g2_track.carry = g2_carry;
    cmdbuf->state.g2_track.open =
-      g2_carry ? BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT) | BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE) : 0;
+      g2_carry || g2_sec
+         ? BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT) | BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE) : 0;
 #endif
 
    return VK_SUCCESS;
@@ -4038,6 +4088,82 @@ panvk_cmd_invalidate_state(struct panvk_cmd_buffer *cmdbuf)
    cmdbuf->state.g2_grid.valid = false;
 #endif
 }
+
+#if PAN_ARCH == 15
+/* PANVK_G2_SEC_TRACK: whether waits of the primary may stay pending across these secondaries.
+ * Emits the one of the vertex/tiler subqueue if one of them needs it. *compute: some use the
+ * compute subqueue. */
+static bool
+g2_sec_execute(struct panvk_cmd_buffer *primary, uint32_t count, const VkCommandBuffer *cmds,
+               bool *compute)
+{
+   struct panvk_device *dev = to_panvk_device(primary->vk.base.device);
+   struct g2_track *t = &primary->state.g2_track;
+   __typeof__(primary->state.g2_lazy) *lazy = &primary->state.g2_lazy;
+   const uint32_t vt = PANVK_SUBQUEUE_VERTEX_TILER;
+   const unsigned opts = panvk_per_arch(g2_vt_track)();
+   const int64_t mode = panvk_g2_live(PANVK_G2_LIVE_SEC_TRACK, debug_get_option_g2_sec_track());
+   uint32_t need = 0;
+
+   *compute = true;
+   if (!(mode & 1) || !lazy->in_render)
+      return false;
+   bool no_compute = true;
+   for (uint32_t i = 0; i < count; i++) {
+      VK_FROM_HANDLE(panvk_cmd_buffer, secondary, cmds[i]);
+
+      if (!secondary->state.g2_track.sec_ok) {
+         panvk_g2_trace("sectrack no early=%#x compute=%d",
+                        secondary->state.g2_track.early_all,
+                        !secondary->state.g2_track.sec_no_compute);
+         return false;
+      }
+      no_compute &= secondary->state.g2_track.sec_no_compute;
+   }
+   *compute = !no_compute;
+
+   const uint32_t n_x = (t->pend | lazy->mask[vt]) ? PANVK_SUBQUEUE_COUNT : 0;
+   for (uint32_t i = 0; i < count * n_x && need != ~0u; i++) {
+      VK_FROM_HANDLE(panvk_cmd_buffer, secondary, cmds[i / n_x]);
+      const uint32_t x = i % n_x;
+      const enum panvk_g2_track_why why =
+         g2_track_sec_needs(dev, t, &secondary->state.g2_track, x, opts);
+
+      if (panvk_g2_diagnostics && (why != PANVK_G2_TRACK_NONE || x == n_x - 1))
+         panvk_g2_trace("sectrack why=%d x=%u pend=%#x frag=%d/%d comp=%d/%d reads=%d/%d", why, x,
+                        t->pend, t->w[1][0].all, t->w[0][0].count + t->w[1][0].count,
+                        t->w[2][0].all, t->w[2][0].count, secondary->state.g2_track.early_r.all,
+                        secondary->state.g2_track.early_r.count);
+      panvk_g2_rec_stat(why == PANVK_G2_TRACK_NONE ? PANVK_G2_REC_TRACK_PASS
+                        : (x == PANVK_SUBQUEUE_COMPUTE ? PANVK_G2_REC_TRACK_C
+                                                       : PANVK_G2_REC_TRACK_F) + why);
+      if (why != PANVK_G2_TRACK_NONE && !(mode & 4))
+         need |= x == PANVK_SUBQUEUE_COMPUTE ? BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE) : ~0u;
+   }
+   if (need) {
+      /* As for a draw: when only what dispatches wrote is in the way, the wait on the fragment
+       * subqueue stays pending. */
+      if (need == BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE) && (opts & 2048) && !t->c_through) {
+         g2_track_settle_some(t, need);
+         panvk_g2_rec_stat(PANVK_G2_REC_CF_VT_COMPUTE);
+      } else {
+         need = ~0u;
+         g2_track_settle(t);
+      }
+      /* Vertex shaders may sample what the fragment work wrote. */
+      lazy->keep_clean = true;
+      panvk_per_arch(g2_flush_lazy_waits_ex)(primary, vt, ~need, PANVK_G2_LAZY_SITE_DRAW);
+      lazy->keep_clean = false;
+   }
+   if (t->open) {
+      for (uint32_t i = 0; i < count; i++) {
+         VK_FROM_HANDLE(panvk_cmd_buffer, secondary, cmds[i]);
+         g2_track_sec_early(t, &secondary->state.g2_track, opts);
+      }
+   }
+   return true;
+}
+#endif
 
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
@@ -4073,10 +4199,31 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
    primary->state.gfx.render.g2_rt_dirty = primary->state.gfx.render.g2_rt_read = 0xff;
 
 #if PAN_ARCH == 15
+   bool g2_compute, g2_compute_known = true;
+   const bool g2_sec =
+      g2_sec_execute(primary, commandBufferCount, pCommandBuffers, &g2_compute);
+   const bool g2_sec_lists =
+      g2_sec && (debug_get_option_g2_sec_track() & 2);
+
    /* Secondaries don't know about waits the primary deferred. */
-   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      if (g2_sec && (i == PANVK_SUBQUEUE_VERTEX_TILER ||
+                     (i == PANVK_SUBQUEUE_COMPUTE && !g2_compute)))
+         continue;
       panvk_per_arch(g2_flush_lazy_waits)(primary, i);
-   panvk_per_arch(g2_cc_settle)(primary);
+   }
+   if (g2_compute)
+      panvk_per_arch(g2_cc_settle)(primary);
+   for (uint32_t i = 0; i < commandBufferCount; i++) {
+      VK_FROM_HANDLE(panvk_cmd_buffer, secondary, pCommandBuffers[i]);
+      const struct g2_track *st = &secondary->state.g2_track;
+
+      g2_compute_known &= g2_ranges_empty(&st->w[PANVK_SUBQUEUE_COMPUTE][1]) &&
+                          g2_ranges_empty(&st->a[PANVK_SUBQUEUE_COMPUTE][1]);
+   }
+   g2_compute_known &= g2_sec;
+   if (g2_compute && g2_compute_known)
+      panvk_per_arch(g2_track_own_compute)(primary, true);
 
    /* Nor about fragment self-waits barriers left to IRD. */
    if (primary->state.g2_ird.owed) {
@@ -4089,12 +4236,15 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
       primary->state.g2_ird.crc_any = false;
       primary->state.g2_ird.crc_n = 0;
    }
-   primary->state.g2_track.vt_wrote = primary->state.g2_track.vt_open = true;
+   if (!g2_sec_lists) {
+      primary->state.g2_track.vt_wrote = true;
+      primary->state.g2_track.vr[1].all = true;
+   }
+   primary->state.g2_track.vt_open = true;
    primary->state.g2_track.vt_new = true;
    primary->state.g2_inv_owed = g2_inv_lazy_mask();
-   primary->state.g2_track.vr[1].all = true;
    /* Nor is it known what they do ahead of waits left to the submission. */
-   if (primary->state.g2_track.open)
+   if (primary->state.g2_track.open && !g2_sec)
       primary->state.g2_track.early_all |= G2_EARLY_SECONDARY;
 #endif
 
@@ -4113,7 +4263,11 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
 
    /* Write out any pending seqno changes to registers before calling
     * secondary command buffers. */
-   flush_sync_points(primary);
+#if PAN_ARCH == 15
+   /* Unless they use none. */
+   if (!g2_sec)
+#endif
+      flush_sync_points(primary);
 
    for (uint32_t i = 0; i < commandBufferCount; i++) {
       VK_FROM_HANDLE(panvk_cmd_buffer, secondary, pCommandBuffers[i]);
@@ -4182,6 +4336,11 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
       for (uint32_t j = 0; j < ARRAY_SIZE(primary->state.cs); j++) {
          struct cs_builder *sec_b = panvk_get_cs_builder(secondary, j);
          assert(cs_is_valid(sec_b));
+#if PAN_ARCH == 15
+         /* All there is on it is the end of the command buffer. */
+         if (g2_sec && !g2_compute && j == PANVK_SUBQUEUE_COMPUTE)
+            continue;
+#endif
          if (!cs_is_empty(sec_b)) {
             struct cs_builder *prim_b = panvk_get_cs_builder(primary, j);
             struct cs_index addr = cs_scratch_reg64(prim_b, 0);
@@ -4245,11 +4404,24 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
    primary->state.g2_lazy.fs_storage_after = true;
    primary->state.g2_lazy.fs_global_after = true;
    primary->state.g2_lazy.cfs_w_after = primary->state.g2_lazy.cfs_g_after = true;
-   primary->state.g2_lazy.cs_wbuf = true;
    primary->state.g2_ird.need_drain = true;
-   g2_track_unknown(&primary->state.g2_track, PANVK_SUBQUEUE_FRAGMENT);
-   g2_track_unknown(&primary->state.g2_track, PANVK_SUBQUEUE_COMPUTE);
-   g2_cc_unknown(primary);
+   if (g2_sec) {
+      for (uint32_t i = 0; i < commandBufferCount; i++) {
+         VK_FROM_HANDLE(panvk_cmd_buffer, secondary, pCommandBuffers[i]);
+
+         g2_track_sec_merge(&primary->state.g2_track, &secondary->state.g2_track, g2_sec_lists);
+         primary->state.g2_track.vt_wrote |= secondary->state.g2_track.vt_wrote;
+      }
+   } else {
+      g2_track_unknown(&primary->state.g2_track, PANVK_SUBQUEUE_FRAGMENT);
+   }
+   if (g2_compute && g2_compute_known) {
+      panvk_per_arch(g2_track_own_compute)(primary, false);
+   } else if (g2_compute) {
+      primary->state.g2_lazy.cs_wbuf = true;
+      g2_track_unknown(&primary->state.g2_track, PANVK_SUBQUEUE_COMPUTE);
+      g2_cc_unknown(primary);
+   }
 #endif
 }
 

@@ -2679,6 +2679,24 @@ get_tiler_desc(struct panvk_cmd_buffer *cmdbuf)
    return VK_SUCCESS;
 }
 
+/* What a pass that is not split up by incremental rendering loads: tmp, or the loads of the pass
+ * themselves when all of them are needed. */
+static const struct pan_fb_load *
+panvk_fb_main_load(const struct panvk_rendering_state *render, struct pan_fb_load *tmp)
+{
+   if (likely(!render->fb.unloaded_rts && !render->fb.unloaded_zs))
+      return &render->fb.load;
+
+   *tmp = render->fb.load;
+   u_foreach_bit(rt, render->fb.unloaded_rts)
+      tmp->rts[rt] = (struct pan_fb_load_target){0};
+   if (render->fb.unloaded_zs & VK_IMAGE_ASPECT_DEPTH_BIT)
+      tmp->z = (struct pan_fb_load_target){0};
+   if (render->fb.unloaded_zs & VK_IMAGE_ASPECT_STENCIL_BIT)
+      tmp->s = (struct pan_fb_load_target){0};
+   return tmp;
+}
+
 static struct pan_tiler_context
 get_tiler_context(struct panvk_cmd_buffer *cmdbuf, uint32_t layer)
 {
@@ -3073,9 +3091,11 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
    bool multiview = cmdbuf->state.gfx.render.view_mask;
 
    struct pan_tiler_context tiler_ctx;
+   struct pan_fb_load main_load_tmp;
+   const struct pan_fb_load *main_load = panvk_fb_main_load(render, &main_load_tmp);
    struct pan_fb_desc_info fbd_info = {
       .fb = &render->fb.layout,
-      .load = &render->fb.load,
+      .load = main_load,
       .store = &render->fb.store,
       .force_zs_crc_ext = has_zs_crc_ext,
       .sample_pos_array_pointer = dev->sample_positions->addr.dev +
@@ -3208,7 +3228,7 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
 
    /* Incremental-rendering loop might set fbd_info.load/store to spill nodes.
     * Set it back to the regular nodes here for CRC patching later. */
-   fbd_info.load = &render->fb.load;
+   fbd_info.load = main_load;
    fbd_info.store = &render->fb.store;
 
    /* Wait for IR info push to complete */
@@ -5512,7 +5532,8 @@ g2_skip_unused_attachments(struct panvk_cmd_buffer *cmdbuf, struct g2_unused_att
       return;
 
    if (new_preload) {
-      struct pan_fb_load load = render->fb.load;
+      struct pan_fb_load tmp;
+      struct pan_fb_load load = *panvk_fb_main_load(render, &tmp);
 
       if (u.zs_nopreload & VK_IMAGE_ASPECT_DEPTH_BIT)
          load.z = (struct pan_fb_load_target){0};
@@ -6886,7 +6907,7 @@ g2_track_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *dra
       g2_track_early(to_panvk_device(cmdbuf->vk.base.device), &cmdbuf->g2_view_cache, t,
                      &cmdbuf->state.gfx.desc_state, &cmdbuf->state.gfx.vs.shader->desc_info,
                      vs->info.reads_images);
-      if (opts & 1024)
+      if ((opts & 1024) || t->sec)
          g2_track_early_reads(cmdbuf, &d);
    }
 
@@ -8069,6 +8090,11 @@ g2_pm_same(const struct panvk_cmd_buffer *cmdbuf, const VkRenderingInfo *info)
       if (view != VK_NULL_HANDLE &&
           (a->imageLayout != b->imageLayout || a->storeOp != b->storeOp ||
            b->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR))
+         return false;
+      /* The held pass may not have loaded it (panvk_fb_main_load()). */
+      if (view != VK_NULL_HANDLE && b->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+          b->storeOp == VK_ATTACHMENT_STORE_OP_NONE && a->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
+          a->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)
          return false;
    }
    return true;

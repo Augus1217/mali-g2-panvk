@@ -27,6 +27,8 @@ enum panvk_g2_live_slot {
    PANVK_G2_LIVE_FPS_LIMIT,
    /* 0: PANVK_G2_SKIP_CS drops nothing */
    PANVK_G2_LIVE_SKIP_CS,
+   /* 0: secondary command buffers wait for everything before them (PANVK_G2_SEC_TRACK) */
+   PANVK_G2_LIVE_SEC_TRACK,
    PANVK_G2_LIVE_COUNT = 64,
 };
 extern const volatile int32_t *panvk_g2_live_map;

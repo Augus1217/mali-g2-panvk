@@ -24,10 +24,10 @@ PanVK 在这款 GPU 上没有通过 Vulkan 一致性认证。请留一个能正�
 
 | 用途 | ZIP | 步骤 |
 | --- | --- | --- |
-| 可自选 Vulkan 驱动的 Android 应用 | `PanVK-Mali-G2-Preview1-Android.zip` | 在应用的 GPU 驱动设置里导入并选中，重启应用。 |
-| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview1-Pair.zip` | 更多 → 组件 → 图形驱动 → 自由搭配 → 导入 .zip。 |
+| 可自选 Vulkan 驱动的 Android 应用 | `PanVK-Mali-G2-Preview2-Android.zip` | 在应用的 GPU 驱动设置里导入并选中，重启应用。 |
+| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview2-Pair.zip` | 更多 → 组件 → 图形驱动 → 自由搭配 → 导入 .zip。 |
 
-在 DroidDeck 里，Linux 运行时驱动选 Preview 1，Android 显示驱动保持导入后的「自动」。再点一次「自动」可能会清空运行时驱动，并重新打开 Mali 桥接。关闭 Mali 桥接和 Venus，然后重启会话。
+在 DroidDeck 里，Linux 运行时驱动选 Preview 2，Android 显示驱动保持导入后的「自动」。再点一次「自动」可能会清空运行时驱动，并重新打开 Mali 桥接。关闭 Mali 桥接和 Venus，然后重启会话。
 
 要换回去，在同一个地方选回原来的驱动，重启应用或会话。DroidDeck 还要恢复原来的 Mali 桥接和 Venus 设置。
 

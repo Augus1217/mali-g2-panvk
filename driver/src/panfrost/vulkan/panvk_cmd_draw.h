@@ -106,6 +106,13 @@ struct panvk_rendering_state {
          struct pan_fb_store store;
       } spill;
 
+      /* Attachments whose contents neither the pass nor what comes after it asks for (loadOp NONE or
+       * DONT_CARE, storeOp NONE). load reads them for the sake of incremental rendering, which
+       * writes everything out in the middle of the pass. A pass that fits does without:
+       * panvk_fb_main_load(). */
+      uint8_t unloaded_rts;
+      VkImageAspectFlags unloaded_zs;
+
       /* nr_samples to be used before framebuffer / tiler descriptor are emitted */
       uint32_t nr_samples;
 

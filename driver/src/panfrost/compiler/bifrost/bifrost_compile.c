@@ -6391,7 +6391,7 @@ bi_compile_variant_nir(nir_shader *nir,
                        struct util_dynarray *binary, struct pan_shader_info *pinfo,
                        struct pan_stats *stats, enum bi_idvs_mode idvs,
                        unsigned sched_mode, unsigned ssa_slack, unsigned lcra_cap,
-                       unsigned reg_cap)
+                       unsigned reg_cap, unsigned max_spills_fills)
 {
    bi_context *ctx = rzalloc(NULL, bi_context);
    ctx->g2_reg_cap = reg_cap;
@@ -6414,6 +6414,7 @@ bi_compile_variant_nir(nir_shader *nir,
       ctx->g2_latency &= ~BITFIELD_BIT(2);
    ctx->g2_ssa_slack = ssa_slack;
    ctx->g2_lcra_cap = lcra_cap;
+   ctx->g2_max_spills_fills = max_spills_fills;
    struct bi_shader_info info = {
       .fau = &pinfo->fau,
       .bifrost = &pinfo->bifrost,
@@ -6841,6 +6842,8 @@ g2_try_slack(bi_context *ctx, nir_shader *nir, const struct pan_compile_inputs *
 {
    const size_t size = ctx->g2_lcra_gave_up ? 0 : binary->size - offset;
    void *first = size ? malloc(size) : NULL;
+   const unsigned mem = ctx->spills + ctx->fills;
+   const unsigned max_mem = ctx->g2_lcra_gave_up ? UINT_MAX : mem - MIN2(mem, 1);
 
    if (size && !first)
       return ctx;
@@ -6858,7 +6861,8 @@ g2_try_slack(bi_context *ctx, nir_shader *nir, const struct pan_compile_inputs *
          mode |= G2_LAT_SHADER | (ctx->g2_latency & 0xff00);
    }
    bi_context *other =
-      bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, mode, slack, cap, 0);
+      bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, mode, slack, cap, 0,
+                             max_mem);
 
    bool keep = ctx->g2_lcra_gave_up ||
                (!other->g2_lcra_gave_up &&
@@ -6976,7 +6980,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
    const unsigned slack = g2_ssa_slack();
    bi_context *ctx =
       bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 0, slack,
-                             slack ? 4 : 0, 0);
+                             slack ? 4 : 0, 0, UINT_MAX);
 
    /* Loads sent together need their registers together. A spill costs the round trips the
     * schedule saves, so then compile without it. */
@@ -6991,7 +6995,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
       *info = info_before;
       binary->size = offset;
       ctx = bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, lat_off, slack,
-                                   slack ? 4 : 0, 0);
+                                   slack ? 4 : 0, 0, UINT_MAX);
    }
 
    /* A few registers more for the allocator to lose to fragmentation are usually much
@@ -7000,7 +7004,11 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
     * it only had to spill a little more than the cap allows, the plain way can still be the
     * better one, so that is a candidate too. */
    if (ctx->g2_lcra_gave_up && ctx->arch >= 15 && pan_g2_spill()) {
-      for (unsigned more = 4; more <= 28; more += 4) {
+      /* The slack only does something where the shader spills in SSA form */
+      const bool slack_matters =
+         ctx->g2_demand > BI_MAX_REGS || (bifrost_debug & BIFROST_DBG_SPILL);
+
+      for (unsigned more = 4; more <= 28 && slack_matters; more += 4) {
          ctx = g2_try_slack(ctx, nir, inputs, binary, info, stats, idvs, offset, &info_before,
                             slack + more, 4, false);
          if (!ctx->g2_lcra_gave_up && ctx->g2_lcra_iters <= 1)
@@ -7015,7 +7023,8 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
       ralloc_free(ctx);
       *info = info_before;
       binary->size = offset;
-      ctx = bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, lat_off, 0, 0, 0);
+      ctx = bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, lat_off, 0, 0, 0,
+                                   UINT_MAX);
    }
 
    /* No higher register step, no more spill and fill instructions, no more TLS. */
@@ -7033,7 +7042,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
          bi_context *other =
             bi_compile_variant_nir(gcm_nir, inputs, binary, info, stats, idvs,
                                    ctx->g2_sched_mode, ctx->g2_ssa_slack,
-                                   ctx->g2_ssa_slack ? 4 : 0, 0);
+                                   ctx->g2_ssa_slack ? 4 : 0, 0, ctx->spills + ctx->fills);
          keep = !other->g2_lcra_gave_up &&
                 other->spills + other->fills <= ctx->spills + ctx->fills &&
                 other->info.work_reg_count <= ctx->info.work_reg_count &&
@@ -7092,7 +7101,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
          bi_context *other =
             bi_compile_variant_nir(sunk, inputs, binary, info, stats, idvs,
                                    ctx->g2_sched_mode | ctx->g2_lat_off, ctx->g2_ssa_slack,
-                                   ctx->g2_ssa_slack ? 4 : 0, 0);
+                                   ctx->g2_ssa_slack ? 4 : 0, 0, ctx->spills + ctx->fills);
          keep = !other->g2_lcra_gave_up &&
                 other->spills + other->fills <= ctx->spills + ctx->fills &&
                 other->spill_cost <= ctx->spill_cost &&
@@ -7137,7 +7146,8 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
          bi_context *other =
             bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs,
                                    1 | ctx->g2_lat_off,
-                                   ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0, 0);
+                                   ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0, 0,
+                                   ctx->spills + ctx->fills);
          /* stats points into info */
          const struct valhall_stats *was =
             idvs == BI_IDVS_VARYING ? &info_first.stats_idvs_varying.valhall
@@ -7181,7 +7191,8 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
          bi_context *other =
             bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs,
                                    1 | ctx->g2_lat_off,
-                                   ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0, 0);
+                                   ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0, 0,
+                                   ctx->spills + ctx->fills);
          if (!other->g2_lcra_gave_up &&
              other->info.work_reg_count < ctx->info.work_reg_count &&
              other->spills + other->fills <= ctx->spills + ctx->fills) {
@@ -7210,7 +7221,8 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
             binary->size = offset;
             bi_context *capped =
                bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs,
-                                      ctx->g2_sched_mode, ctx->g2_ssa_slack + 4, 4, cap);
+                                      ctx->g2_sched_mode, ctx->g2_ssa_slack + 4, 4, cap,
+                                      4 * tight);
             if (!capped->g2_lcra_gave_up && capped->info.work_reg_count <= cap &&
                 capped->spills + capped->fills <= 4 * tight) {
                ralloc_free(ctx);
@@ -7252,7 +7264,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
                                       ctx->g2_sched_mode | G2_LAT_SHADER | G2_LAT_TRIAL |
                                          ((step - spare) << 8),
                                       ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0,
-                                      ctx->g2_reg_cap);
+                                      ctx->g2_reg_cap, ctx->spills + ctx->fills);
             keep = other->g2_lat_used && !other->g2_lcra_gave_up && other->info.work_reg_count <= step &&
                    other->spills + other->fills <= ctx->spills + ctx->fills &&
                    /* PAN_G2_LATENCY bit 29: not when it only fits with most of its vectors moved
@@ -7299,7 +7311,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
 
       bi_context *other =
          bi_compile_variant_nir(gcm_nir, inputs, &alt, info, stats, idvs, mode,
-                                ctx->g2_ssa_slack, 1, 0);
+                                ctx->g2_ssa_slack, 1, 0, 0);
       if (!other->g2_lcra_gave_up && !other->spills && !other->fills &&
           other->info.work_reg_count <= ctx->info.work_reg_count &&
           other->info.tls_size <= ctx->info.tls_size &&
