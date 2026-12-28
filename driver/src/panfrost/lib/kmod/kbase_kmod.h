@@ -208,6 +208,11 @@ uint64_t pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *group,
                                    uint32_t signal_queue_mask, uint64_t wait_seq, bool fence_next,
                                    pan_kmod_kbase_done_cb done, void *data);
 
+/* Has the group's next submission wait on the GPU for those of handles that have a sync file.
+ * Returns how many are left, moved to the front, for the caller to wait for. */
+unsigned pan_kmod_kbase_csf_wait_foreign(struct pan_kmod_kbase_csf_group *group,
+                                         uint32_t *handles, unsigned count);
+
 /* Waits for the submission seq (0: the latest) to complete. False on timeout. */
 bool pan_kmod_kbase_csf_wait(struct pan_kmod_kbase_csf_group *group, uint64_t seq,
                              int64_t abs_timeout_ns);

@@ -408,8 +408,8 @@ panvk_copy_image_to_image(struct panvk_image *dst,
    assert(dst_plane_idx < PANVK_MAX_PLANES);
    struct panvk_image_plane *src_plane = &src->planes[src_plane_idx];
    struct panvk_image_plane *dst_plane = &dst->planes[dst_plane_idx];
-   const struct pan_image_layout *src_plane_layout = &dst_plane->plane.layout;
-   const struct pan_image_layout *dst_plane_layout = &src_plane->plane.layout;
+   const struct pan_image_layout *src_plane_layout = &src_plane->plane.layout;
+   const struct pan_image_layout *dst_plane_layout = &dst_plane->plane.layout;
    const struct pan_image_slice_layout *src_slice_layout =
       &src_plane_layout->slices[src_subres.mipLevel];
    const struct pan_image_slice_layout *dst_slice_layout =

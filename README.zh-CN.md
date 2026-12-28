@@ -24,12 +24,24 @@ PanVK 在这款 GPU 上没有通过 Vulkan 一致性认证。请留一个能正�
 
 | 用途 | ZIP | 步骤 |
 | --- | --- | --- |
-| 可自选 Vulkan 驱动的 Android 应用 | `PanVK-Mali-G2-Preview2-Android.zip` | 在应用的 GPU 驱动设置里导入并选中，重启应用。 |
-| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview2-Pair.zip` | 更多 → 组件 → 图形驱动 → 自由搭配 → 导入 .zip。 |
+| 可自选 Vulkan 驱动的 Android 应用 | `PanVK-Mali-G2-Preview3-Android.zip` | 在应用的 GPU 驱动设置里导入并选中，重启应用。 |
+| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview3-Pair.zip` | 更多 → 组件 → 图形驱动 → 自由搭配 → 导入 .zip。 |
 
-在 DroidDeck 里，Linux 运行时驱动选 Preview 2，Android 显示驱动保持导入后的「自动」。再点一次「自动」可能会清空运行时驱动，并重新打开 Mali 桥接。关闭 Mali 桥接和 Venus，然后重启会话。
+在 DroidDeck 里，Linux 运行时驱动选 Preview 3，Android 显示驱动保持导入后的「自动」。再点一次「自动」可能会清空运行时驱动，并重新打开 Mali 桥接。关闭 Mali 桥接和 Venus，然后重启会话。
 
 要换回去，在同一个地方选回原来的驱动，重启应用或会话。DroidDeck 还要恢复原来的 Mali 桥接和 Venus 设置。
+
+**让 Steam 界面用 Vulkan 绘制**
+
+在 Release 里再下载 `droiddeck-env`，放到平板的 `Android/data/com.droiddeck.launcher/files/`，然后重启会话。界面更流畅，打开悬浮菜单时也能看见后面的游戏。文件名不能变，不要带 `.txt` 之类的后缀。
+
+用 adb 的话：
+
+```sh
+adb push droiddeck-env /sdcard/Android/data/com.droiddeck.launcher/files/
+```
+
+DroidDeck 默认不对这款 GPU 打开这种绘制方式，因为有别的 Mali 手机打开后重启过。只在玄戒 O3 平板上测过，玄戒 O1 不要用。想恢复，删掉这个文件，重启会话。
 
 某个游戏变慢时，可以试着关掉[提前深度测试](docs/settings.zh-CN.md)。
 
@@ -44,7 +56,7 @@ PanVK 在这款 GPU 上没有通过 Vulkan 一致性认证。请留一个能正�
 | 可自选 Vulkan 驱动的 Android 应用 | `PanVK-XRing-O1-Experimental1-Android.zip` |
 | DroidDeck 0.9.0 | `PanVK-XRing-O1-Experimental1-Pair.zip` |
 
-试过的话，请在 [Issues](../../issues) 告诉我们设备型号、用的应用或游戏、看到了什么，有日志请附上。能正常用也请说一声。玄戒 O3 请用 Preview 2。
+试过的话，请在 [Issues](../../issues) 告诉我们设备型号、用的应用或游戏、看到了什么，有日志请附上。能正常用也请说一声。玄戒 O3 请用 Preview 3。
 
 ## 编译
 

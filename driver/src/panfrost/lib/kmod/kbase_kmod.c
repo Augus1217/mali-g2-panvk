@@ -95,6 +95,11 @@ DEBUG_GET_ONCE_NUM_OPTION(kbase_wait_poll, "PANVK_KBASE_WAIT_POLL", 0)
  * of each queue inside its group, 4 bits per queue from bit 0: vertex/tiler, fragment, compute. 0 keeps
  * 1. 31 (0x1f) puts the vertex/tiler queue above the others. The vendor driver uses 8 for all. */
 DEBUG_GET_ONCE_NUM_OPTION(kbase_queue_prio, "PANVK_KBASE_QUEUE_PRIO", 0)
+/* PANVK_KBASE_GPU_WAIT (debug.mesa.panvk.kbase.gpu.wait): 1 has the GPU wait for the semaphores
+ * another process or queue signals, 0 the thread that submits. A frame that goes through several
+ * processes holds up each of them otherwise: an X server that copies a window cannot look after
+ * its clients until the GPU has finished drawing that window. */
+DEBUG_GET_ONCE_NUM_OPTION(kbase_gpu_wait, "PANVK_KBASE_GPU_WAIT", DETECT_OS_ANDROID ? 0 : 1)
 
 static uint64_t kb_lat[PAN_KMOD_KBASE_LAT_COUNT];
 
@@ -430,10 +435,13 @@ kbase_kmod_query_props(int fd, struct pan_kmod_dev_props *props)
 
    /* Without this the mask is zero, every queue priority is refused, and vkCreateDevice
     * fails with VK_ERROR_NOT_PERMITTED -- which reads as a permissions problem rather
-    * than a field nobody filled in. MEDIUM only: the JM backend does not hook up the
-    * other priorities anyway (panvk filters them itself for arch < 10), and claiming a
-    * priority kbase has not been asked for would be inventing a capability. */
+    * than a field nobody filled in. CSF queue groups also take low and high, high being what
+    * compositors ask for; the kernel has the last word when the group is created. The JM backend
+    * does not hook up anything but medium. */
    props->allowed_group_priorities_mask = PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM;
+   if (PAN_ARCH_MAJOR(props->gpu_id) >= 10)
+      props->allowed_group_priorities_mask |=
+         PAN_KMOD_GROUP_ALLOW_PRIORITY_LOW | PAN_KMOD_GROUP_ALLOW_PRIORITY_HIGH;
 
 #if defined(__aarch64__)
    /* The GPU's SYSTEM_TIMESTAMP (what a WRITE_VALUE job stores) is the SoC's system counter, the
@@ -1501,7 +1509,8 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
 
    for (;;) {
       unsigned done = 0, first = UINT32_MAX;
-      bool external = false, saw = false;
+      unsigned nr_external = 0;
+      bool saw = false;
       uint64_t signal_ns = 0;
       struct pollfd own[8];
       unsigned nr_own = 0;
@@ -1511,10 +1520,13 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
             return -EINVAL;
          if (o->state == KS_SUBMITTED && o->external) {
             struct pollfd pfd = {.fd = o->fd, .events = POLLIN};
-            if (o->fd < 0 || poll(&pfd, 1, 0) > 0)
+            if (o->fd < 0 || poll(&pfd, 1, 0) > 0) {
                ks_set_state(o, KS_SIGNALED, -1);
-            else
-               external = true;
+            } else {
+               nr_external++;
+               if (nr_own < ARRAY_SIZE(own))
+                  own[nr_own++] = pfd;
+            }
          } else if (wait_poll && !available && o->state == KS_SUBMITTED && o->fd >= 0) {
             /* The sync file of our own submission: signaled there means finished, whether
              * the event thread has got to it or not. Its completion finds the generation
@@ -1556,9 +1568,11 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
          return -ETIME;
       if (diag && !slept_from)
          slept_from = ks_now();
-      if (nr_own && !external) {
+      if (nr_own && (!nr_external || nr_own == n - done)) {
          /* Sleep on the sync files, without the lock. Whatever else can end the wait (a
-          * signal from the application, a reset) is picked up within two milliseconds. */
+          * signal from the application, a reset) is picked up within two milliseconds. With
+          * imported ones, only when nothing but sync files is left to wait for: those signal
+          * without telling anyone, and every process a frame passes through waits for one. */
          int ms = 2;
          if (timeout_nsec != INT64_MAX) {
             const uint64_t now = ks_now();
@@ -1576,7 +1590,7 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
          pthread_mutex_lock(&ks_lock);
          continue;
       }
-      if (external) {
+      if (nr_external) {
          /* An imported sync file signals without telling anyone: look again in a millisecond. */
          const uint64_t next = MIN2((uint64_t)timeout_nsec, ks_now() + 1000000ull);
          const struct timespec ts = {.tv_sec = next / 1000000000ull, .tv_nsec = next % 1000000000ull};
@@ -2566,6 +2580,11 @@ struct pan_kmod_kbase_csf_group {
    uint64_t next_seq, done_seq;
    /* Diagnostics: when the GPU was done with everything completed so far. */
    uint64_t gap_end;
+   /* The KCPU queue that turns foreign sync files into values of a seqno of its own, the last
+    * value asked for, and the one the next submission has to wait for (0: none). */
+   bool kcpu_wait_created;
+   uint8_t kcpu_wait_id;
+   uint64_t foreign_next, foreign_wait;
    bool faulted;
    uint64_t test_lost_at; /* KBASE_CSF_TEST_LOST: when to act as if kbase reported an error */
 };
@@ -2623,11 +2642,21 @@ struct kbase_ioctl_kcpu_queue_enqueue {
 #define KBASE_IOCTL_KCPU_QUEUE_DELETE _IOW(KBASE_IOCTL_TYPE, 46, struct kbase_ioctl_kcpu_queue_delete)
 #define KBASE_IOCTL_KCPU_QUEUE_ENQUEUE                                                              _IOW(KBASE_IOCTL_TYPE, 47, struct kbase_ioctl_kcpu_queue_enqueue)
 #define BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL        0
+#define BASE_KCPU_COMMAND_TYPE_FENCE_WAIT          1
 #define BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION  4
+#define BASE_KCPU_COMMAND_TYPE_CQS_SET_OPERATION   5
+#define BASE_KCPU_COMMAND_TYPE_ERROR_BARRIER       12
 struct base_cqs_wait_operation_info {
    uint64_t addr;
    uint64_t val;
    uint8_t operation; /* 1: wait while *addr <= val */
+   uint8_t data_type; /* 1: u64 */
+   uint8_t padding[6];
+};
+struct base_cqs_set_operation_info {
+   uint64_t addr;
+   uint64_t val;
+   uint8_t operation; /* 1: *addr = val */
    uint8_t data_type; /* 1: u64 */
    uint8_t padding[6];
 };
@@ -2643,6 +2672,11 @@ struct base_kcpu_command {
          uint32_t nr_objs;
          uint32_t inherit_err_flags;
       } cqs_wait_operation;
+      struct {
+         uint64_t objs;
+         uint32_t nr_objs;
+         uint32_t padding;
+      } cqs_set_operation;
       uint64_t pad[2];
    } info;
 };
@@ -2821,6 +2855,9 @@ kbase_csf_alloc(struct kbase_kmod_dev *kdev, uint64_t size, uint64_t flags, uint
 #define KBASE_CSF_STAMP(slot, q, end)                                                              \
    (64 + ((slot) - 1) * 2 * PAN_KMOD_KBASE_CSF_MAX_QUEUES +                                        \
     ((end) ? PAN_KMOD_KBASE_CSF_MAX_QUEUES : 0) + (q))
+
+/* Where the foreign waits' seqno is, in u64s: past the queues' own, ahead of the stamps. */
+#define KBASE_CSF_FOREIGN_SEQNO 40
 
 static uint64_t kb_last_wake;
 
@@ -3135,6 +3172,7 @@ pan_kmod_kbase_csf_group_create(struct pan_kmod_dev *dev, unsigned nr_queues,
       goto err_free;
    for (unsigned q = 0; q < nr_queues; q++)
       g->seqno[q * 8] = 0;
+   g->seqno[KBASE_CSF_FOREIGN_SEQNO] = 0;
 
    union kbase_ioctl_cs_queue_group_create gc = {
       .in = {
@@ -3290,6 +3328,10 @@ pan_kmod_kbase_csf_group_destroy(struct pan_kmod_kbase_csf_group *g)
       pan_kmod_ioctl(kdev->base.fd, KBASE_IOCTL_CS_QUEUE_TERMINATE, &a);
       munmap(r->cpu, KBASE_CSF_RING_SIZE);
    }
+   if (g->kcpu_wait_created) {
+      struct kbase_ioctl_kcpu_queue_delete del = {.id = g->kcpu_wait_id};
+      pan_kmod_ioctl(kdev->base.fd, KBASE_IOCTL_KCPU_QUEUE_DELETE, &del);
+   }
    if (g->dvs)
       munmap(g->dvs, KBASE_DVS_PAGES * 4096);
    munmap((void *)g->seqno, 4096);
@@ -3402,6 +3444,97 @@ kbase_csf_signal_queues(struct pan_kmod_kbase_csf_group *g, uint32_t mask, uint3
    return true;
 }
 
+static bool
+kbase_csf_kcpu_enqueue(struct kbase_kmod_dev *kdev, uint8_t id, const struct base_kcpu_command *cmd)
+{
+   struct kbase_ioctl_kcpu_queue_enqueue enq = {
+      .addr = (uintptr_t)cmd, .nr_commands = 1, .id = id};
+   return !pan_kmod_ioctl(kdev->base.fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enq);
+}
+
+unsigned
+pan_kmod_kbase_csf_wait_foreign(struct pan_kmod_kbase_csf_group *g, uint32_t *handles,
+                                unsigned count)
+{
+   if (!debug_get_option_kbase_gpu_wait())
+      return count;
+
+   /* What has a sync file can be waited for by the kernel; the others stay with the caller. */
+   int fds[16];
+   uint32_t of[16];
+   unsigned nr = 0, left = 0;
+   pthread_mutex_lock(&ks_lock);
+   for (unsigned i = 0; i < count; i++) {
+      const struct ks_obj *o = ks_get(handles[i]);
+      if (o && o->state == KS_SIGNALED)
+         continue;
+      if (o && o->state == KS_SUBMITTED && o->fd >= 0 && nr < ARRAY_SIZE(fds)) {
+         struct pollfd pfd = {.fd = o->fd, .events = POLLIN};
+         if (poll(&pfd, 1, 0) > 0)
+            continue;
+         const int fd = dup(o->fd);
+         if (fd >= 0) {
+            of[nr] = handles[i];
+            fds[nr++] = fd;
+            continue;
+         }
+      }
+      handles[left++] = handles[i];
+   }
+   pthread_mutex_unlock(&ks_lock);
+   if (!nr)
+      return left;
+
+   /* The kernel runs the commands of a queue in order: when the last of the fences has signaled,
+    * it writes the seqno and has the firmware look at it again. The barrier keeps an error of
+    * somebody else's work from becoming ours. */
+   struct kbase_kmod_dev *kdev = g->kdev;
+   if (!g->kcpu_wait_created) {
+      struct kbase_ioctl_kcpu_queue_new nq = {0};
+      if (!pan_kmod_ioctl(kdev->base.fd, KBASE_IOCTL_KCPU_QUEUE_CREATE, &nq)) {
+         g->kcpu_wait_id = nq.id;
+         g->kcpu_wait_created = true;
+      }
+   }
+   bool ok = g->kcpu_wait_created;
+   for (unsigned i = 0; ok && i < nr; i++) {
+      struct base_fence fence = {.basep = {.fd = fds[i], .stream_fd = -1}};
+      const struct base_kcpu_command wait = {.type = BASE_KCPU_COMMAND_TYPE_FENCE_WAIT,
+                                             .info.fence = {.fence = (uintptr_t)&fence}};
+      ok = kbase_csf_kcpu_enqueue(kdev, g->kcpu_wait_id, &wait);
+   }
+   if (ok) {
+      const struct base_cqs_set_operation_info set = {
+         .addr = g->seq_va + KBASE_CSF_FOREIGN_SEQNO * 8,
+         .val = g->foreign_next + 1,
+         .operation = 1,
+         .data_type = 1,
+      };
+      const struct base_kcpu_command cmds[2] = {
+         {.type = BASE_KCPU_COMMAND_TYPE_ERROR_BARRIER},
+         {.type = BASE_KCPU_COMMAND_TYPE_CQS_SET_OPERATION,
+          .info.cqs_set_operation = {.objs = (uintptr_t)&set, .nr_objs = 1}},
+      };
+      ok = kbase_csf_kcpu_enqueue(kdev, g->kcpu_wait_id, &cmds[0]) &&
+           kbase_csf_kcpu_enqueue(kdev, g->kcpu_wait_id, &cmds[1]);
+   }
+   if (ok) {
+      g->foreign_wait = ++g->foreign_next;
+   } else {
+      static bool said;
+      if (!said)
+         mesa_logw("kbase: the GPU cannot wait for a sync file (err=%d), the CPU does", errno);
+      said = true;
+      /* A set that did get through later writes a value nobody waits for. */
+      g->foreign_next++;
+      for (unsigned i = 0; i < nr; i++)
+         handles[left++] = of[i];
+   }
+   for (unsigned i = 0; i < nr; i++)
+      close(fds[i]);
+   return left;
+}
+
 uint64_t
 pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
                           const struct pan_kmod_kbase_cs_call *calls, unsigned nr_calls,
@@ -3456,8 +3589,24 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
       }
    }
 
+   const bool foreign = g->foreign_wait != 0;
+   if (foreign) {
+      u_foreach_bit(q, mask) {
+         struct kbase_csf_ring *r = &g->ring[q];
+         if (!kbase_csf_ring_reserve(g, r, 3 * 8))
+            return 0;
+         kbase_csf_emit(r, cs_ins(CS_OP_MOVE48,
+                                  (A << 48) | (g->seq_va + KBASE_CSF_FOREIGN_SEQNO * 8)));
+         kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (V << 48) | (g->foreign_wait - 1)));
+         kbase_csf_emit(r, cs_ins(CS_OP_SYNC_WAIT64, (A << 40) | (V << 32) | (1u << 28)));
+      }
+      g->foreign_wait = 0;
+   }
+
+   /* Behind a foreign wait always flush: one that starts between now and the end of the wait
+    * says nothing about what was written by then. */
    uint32_t flush_id = 0;
-   for (unsigned i = 0; i < nr_calls; i++) {
+   for (unsigned i = 0; !foreign && i < nr_calls; i++) {
       if (calls[i].size && calls[i].flush) {
          flush_id = kbase_csf_flush_id(c);
          break;

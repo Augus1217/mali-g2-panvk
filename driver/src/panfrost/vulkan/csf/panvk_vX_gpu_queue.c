@@ -798,7 +798,10 @@ create_group(struct panvk_gpu_queue *queue,
             phys_dev->fragment_core_mask, max_compute_cores, max_fragment_cores,
             prio_override >= 0 && prio_override <= 2 ? prio_override : kbase_prio[group_priority]);
       if (!queue->kbase_group)
-         return panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+         return panvk_errorf(dev,
+                             group_priority == PANTHOR_GROUP_PRIORITY_HIGH
+                                ? VK_ERROR_NOT_PERMITTED_KHR
+                                : VK_ERROR_INITIALIZATION_FAILED,
                              "Failed to create a scheduling group");
       return VK_SUCCESS;
    }
@@ -2127,8 +2130,11 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
       }
 
       /* Signaled by our own earlier submissions: the rings wait for them on the GPU. */
-      const unsigned others = pan_kmod_kbase_sync_csf_split(waits, vk_submit->wait_count,
-                                                            queue->kbase_group, &wait_seq);
+      unsigned others = pan_kmod_kbase_sync_csf_split(waits, vk_submit->wait_count,
+                                                      queue->kbase_group, &wait_seq);
+      /* Somebody else's: the kernel tells the rings, as far as there is a sync file. */
+      if (others)
+         others = pan_kmod_kbase_csf_wait_foreign(queue->kbase_group, waits, others);
       if (others) {
          const uint64_t t0 = g2_now_ns();
          dev->vk.sync->wait(dev->vk.sync, waits, others, INT64_MAX,

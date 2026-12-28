@@ -24,12 +24,24 @@ Download one ZIP from [Releases](../../releases).
 
 | Use | ZIP | Steps |
 | --- | --- | --- |
-| Android app with a Vulkan driver picker | `PanVK-Mali-G2-Preview2-Android.zip` | Import it in the app's GPU driver settings, select it, restart the app. |
-| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview2-Pair.zip` | More → Components → GPU drivers → Mix and match → Import .zip. |
+| Android app with a Vulkan driver picker | `PanVK-Mali-G2-Preview3-Android.zip` | Import it in the app's GPU driver settings, select it, restart the app. |
+| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview3-Pair.zip` | More → Components → GPU drivers → Mix and match → Import .zip. |
 
-In DroidDeck, choose Preview 2 as the Linux runtime driver and leave the Android display driver as imported (Auto). Tapping Auto again can clear the runtime driver and turn MaliBridge back on. Keep MaliBridge and Venus off, then restart the session.
+In DroidDeck, choose Preview 3 as the Linux runtime driver and leave the Android display driver as imported (Auto). Tapping Auto again can clear the runtime driver and turn MaliBridge back on. Keep MaliBridge and Venus off, then restart the session.
 
 To go back, select your previous driver in the same place and restart the app or session. In DroidDeck, also restore your MaliBridge and Venus settings.
+
+**Draw the Steam interface with Vulkan**
+
+Also download `droiddeck-env` from the release, put it in `Android/data/com.droiddeck.launcher/files/` on the tablet and restart the session. The interface is smoother, and the game stays visible behind the overlay menus. Keep the file name as it is, without an extension such as `.txt`.
+
+With adb:
+
+```sh
+adb push droiddeck-env /sdcard/Android/data/com.droiddeck.launcher/files/
+```
+
+DroidDeck leaves this off on this GPU, because another Mali phone restarted with it. It was tested only on a tablet with XRing O3; do not use it on XRing O1. To undo it, delete the file and restart the session.
 
 If a game gets slower, try turning [early depth testing](docs/settings.md) off.
 
@@ -44,7 +56,7 @@ Download it from [XRing O1 Experimental 1](../../releases/tag/v0.1.0-o1-experime
 | Android app with a Vulkan driver picker | `PanVK-XRing-O1-Experimental1-Android.zip` |
 | DroidDeck 0.9.0 | `PanVK-XRing-O1-Experimental1-Pair.zip` |
 
-If you try it, please open an [issue](../../issues) with your device, the app or game, what you saw and a log if you have one. "It works" helps too. On XRing O3, use Preview 2.
+If you try it, please open an [issue](../../issues) with your device, the app or game, what you saw and a log if you have one. "It works" helps too. On XRing O3, use Preview 3.
 
 ## Build
 

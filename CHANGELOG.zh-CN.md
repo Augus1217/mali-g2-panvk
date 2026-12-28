@@ -2,6 +2,13 @@
 
 [English](CHANGELOG.md)
 
+## [0.1.0-preview.3](../../releases/tag/v0.1.0-preview.3) - 2026-12-28
+
+- DroidDeck：新增 `droiddeck-env` 设置文件，让 Steam 界面用 Vulkan 绘制。滑动更流畅，悬浮菜单后面不再是黑色。
+- DroidDeck：等别的程序画完时由 GPU 等待，不再占住 CPU。
+- DroidDeck：合成器可以用高优先级的 GPU 队列。
+- 修正 `vkCopyImageToImage` 在两张图布局不同时写错位置。
+
 ## [0.1.0-o1-experimental.1](../../releases/tag/v0.1.0-o1-experimental.1) - 2026-12-27
 
 单独给玄戒 O1（Immortalis-G925，Valhall v13）的包。**没有在实机上测试过。**

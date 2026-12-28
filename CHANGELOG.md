@@ -2,6 +2,13 @@
 
 [简体中文](CHANGELOG.zh-CN.md)
 
+## [0.1.0-preview.3](../../releases/tag/v0.1.0-preview.3) - 2026-12-28
+
+- DroidDeck: a `droiddeck-env` settings file makes the Steam interface draw with Vulkan. Scrolling is smoother, and the overlay menus no longer have a black background.
+- DroidDeck: the GPU waits for other programs' frames instead of the CPU.
+- DroidDeck: the compositor can use a high-priority GPU queue.
+- `vkCopyImageToImage` no longer writes to the wrong place when the two images have different layouts.
+
 ## [0.1.0-o1-experimental.1](../../releases/tag/v0.1.0-o1-experimental.1) - 2026-12-27
 
 Separate build for XRing O1 (Immortalis-G925, Valhall v13). **Not tested on real hardware.**
