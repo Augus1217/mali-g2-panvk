@@ -2,6 +2,11 @@
 
 [English](CHANGELOG.md)
 
+## O3 驱动助手 0.9 - 2026-12-28
+
+- 驱动只下载一个 ZIP。
+- 有 root 时，一键让 DroidDeck 的 Steam 界面用 Vulkan 绘制。
+
 ## O3 驱动助手 0.8 - 2026-12-28
 
 配套 APP 首次公开。
@@ -12,7 +17,7 @@
 
 ## [0.1.0-preview.3](../../releases/tag/v0.1.0-preview.3) - 2026-12-28
 
-- DroidDeck：新增 `droiddeck-env` 设置文件，让 Steam 界面用 Vulkan 绘制。滑动更流畅，悬浮菜单后面不再是黑色。
+- DroidDeck 和 Android 应用共用一个 ZIP。
 - DroidDeck：等别的程序画完时由 GPU 等待，不再占住 CPU。
 - DroidDeck：合成器可以用高优先级的 GPU 队列。
 - 修正 `vkCopyImageToImage` 在两张图布局不同时写错位置。

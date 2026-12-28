@@ -1,4 +1,0 @@
-DD_STEAM_SOFT_COMPOSITING=0
-DD_WEBHELPER_ARGS=--no-zygote -AudioServiceOutOfProcess --use-gl=angle --use-angle=vulkan +Vulkan +VulkanFromANGLE +DefaultANGLEVulkan +PurgeOldCacheEntriesOnTimer +PruneOldTransferCacheEntries +ReclaimPrepaintTilesWhenIdle +ReclaimOldPrepaintTiles +ReclaimResourcesDelayedFlushInBackground
-MESA_GL_VERSION_OVERRIDE=4.3
-MESA_GLSL_VERSION_OVERRIDE=430
