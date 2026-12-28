@@ -326,6 +326,16 @@ ICD_DEFINE_NONDISP_HANDLE_CASTS(VkIcdSurfaceBase, VkSurfaceKHR)
 VkDeviceMemory
 wsi_common_get_memory(VkSwapchainKHR _swapchain, uint32_t index);
 
+/* gamescope shows the swapchain's next present in its turn (FIFO), and not before `time` (CLOCK_MONOTONIC, 0 for as
+ * soon as possible). With an `id` other than 0 wsi_wayland_gamescope_shown() tells when it was shown. False: the
+ * swapchain is not shown by gamescope. */
+bool
+wsi_wayland_gamescope_next(VkSwapchainKHR _swapchain, uint32_t id, uint64_t time);
+
+/* The last present shown that had an id. False: none yet. */
+bool
+wsi_wayland_gamescope_shown(VkSwapchainKHR _swapchain, uint32_t *id, uint64_t *time);
+
 VkResult
 wsi_common_acquire_next_image2(const struct wsi_device *wsi,
                                VkDevice device,

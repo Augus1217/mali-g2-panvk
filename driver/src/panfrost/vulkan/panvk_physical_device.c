@@ -11,6 +11,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -490,12 +491,38 @@ panvk_process_is(const char *name)
    return n && !strcmp(cmd, name);
 }
 
+#if !DETECT_OS_ANDROID
+/* A Linux system inside an Android application (DroidDeck) has this driver in the application's own folder, and the
+ * shared folder at its Android path. Its options are for the games Steam starts, not for Steam's interface or the
+ * compositor. */
+static bool
+panvk_host_package(char *out, size_t size)
+{
+   const char *app = getenv("SteamAppId"), *game = getenv("SteamGameId");
+   if (!(app && atoll(app)) && !(game && strtoull(game, NULL, 10)))
+      return false;
+
+   Dl_info info;
+   if (!dladdr(panvk_host_package, &info) || !info.dli_fname)
+      return false;
+   const char *at = info.dli_fname;
+   if (!strncmp(at, "/data/data/", 11))
+      at += 11;
+   else if (!strncmp(at, "/data/user/", 11) && (at = strchr(at + 11, '/')))
+      at++;
+   else
+      return false;
+   const size_t length = strcspn(at, "/");
+   return length && at[length] && snprintf(out, size, "%.*s", (int)length, at) < (int)size;
+}
+#endif
+
 static bool
 panvk_app_package(char *out, size_t size)
 {
-   /* Packages and their folders are Android's; elsewhere the options come from the environment. */
-   if (!DETECT_OS_ANDROID)
-      return false;
+#if !DETECT_OS_ANDROID
+   return panvk_host_package(out, size);
+#endif
 
    char cmd[128] = {0};
    FILE *f = fopen("/proc/self/cmdline", "re");

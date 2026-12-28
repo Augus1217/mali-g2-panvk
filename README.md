@@ -26,20 +26,20 @@ Download from [panvk.dotslash.pro](https://panvk.dotslash.pro) or [Releases](../
 
 **O3 Driver Assistant (optional)**
 
-`O3-Driver-Assistant-0.11.apk`, in English and Chinese:
+`O3-Driver-Assistant-0.12.apk`, in English and Chinese:
 
 - Checks for new versions and downloads the driver to `Download/PanVK` on the tablet.
-- Sets driver options per Android game.
+- Sets driver options per Android game and for the Steam games in DroidDeck: overlay, frame generation, frame rate limit and more.
 - With root, makes DroidDeck draw the Steam interface with Vulkan for smoother scrolling.
 
 **Driver**
 
 | App | ZIP | Steps |
 | --- | --- | --- |
-| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview3-Pair.zip` | More → Components → Drivers → Mix and match → Import .zip. |
-| Android app with a Vulkan driver picker | `PanVK-Mali-G2-Preview3-Android.zip` | Import it in the app's GPU driver settings, select it, restart the app. |
+| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview4-Pair.zip` | More → Components → Drivers → Mix and match → Import .zip. |
+| Android app with a Vulkan driver picker | `PanVK-Mali-G2-Preview4-Android.zip` | Import it in the app's GPU driver settings, select it, restart the app. |
 
-In DroidDeck, choose Preview 3 as the Linux runtime driver and leave the Android display driver as imported (Auto). Tapping Auto again can clear the runtime driver and turn MaliBridge back on. Keep MaliBridge and Venus off, then restart the session.
+In DroidDeck, choose Preview 4 as the Linux runtime driver and leave the Android display driver as imported (Auto). Tapping Auto again can clear the runtime driver and turn MaliBridge back on. Keep MaliBridge and Venus off, then restart the session.
 
 To go back, select your previous driver in the same place and restart the app or session. In DroidDeck, also restore your MaliBridge and Venus settings.
 

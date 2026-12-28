@@ -108,7 +108,8 @@ if [ ! -f "$BUILD/build.ninja" ]; then
       -Dllvm=disabled -Dlmsensors=disabled -Dperfetto=false -Dxmlconfig=disabled \
       -Dopengl=false -Dglx=disabled -Dgbm=disabled -Degl=disabled
 fi
-meson configure "$BUILD" -Dc_args="$ARGS" -Dcpp_args="$ARGS"
+[ "${LSFG:-0}" = 1 ] && LSFG_OPT=true || LSFG_OPT=false # see build.sh
+meson configure "$BUILD" -Dc_args="$ARGS" -Dcpp_args="$ARGS" -Dpanvk-g2-lsfg=$LSFG_OPT
 ninja ${JOBS:+-j "$JOBS"} -C "$BUILD" src/panfrost/vulkan/libvulkan_panfrost.so
 
 "$BIN/llvm-strip" -o "$BUILD/libvulkan_panfrost.so" "$BUILD/src/panfrost/vulkan/libvulkan_panfrost.so"

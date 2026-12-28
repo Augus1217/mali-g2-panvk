@@ -37,9 +37,16 @@
 #include "vk_queue.h"
 #include "vk_util.h"
 #include "vulkan/vulkan.h"
+
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
 #include "vulkan/vulkan_android.h"
 
 #include <system/window.h>
+#else
+#include "panvk_entrypoints.h"
+#include "wsi_common.h"
+#include "wsi_common_entrypoints.h"
+#endif
 
 DEBUG_GET_ONCE_NUM_OPTION(g2_framegen, "PANVK_G2_FRAMEGEN", -1)
 DEBUG_GET_ONCE_NUM_OPTION(g2_hud, "PANVK_G2_HUD", 0)
@@ -188,6 +195,9 @@ struct fg_swapchain {
    int64_t last_frame_ns;
    uint64_t interval_ns, draw_ns;
    bool paced;
+   /* gamescope: when the last pairs were presented, and how long their generated frames took to be shown. */
+   uint32_t pair, shown_pair;
+   int64_t pair_ns[8], shown_after_ns;
    unsigned held_pairs, free_pairs;
    int64_t break_ns, break_end_ns;
    /* See FG_WINDOW. */
@@ -224,6 +234,7 @@ static struct {
    } surfaces[FG_MAX_SWAPCHAINS];
 } fg = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
 /* The loader's functions ours stand in for. */
 static PFN_vkCreateAndroidSurfaceKHR real_CreateAndroidSurface;
 static PFN_vkDestroySurfaceKHR real_DestroySurface;
@@ -234,6 +245,37 @@ static PFN_vkAcquireNextImageKHR real_AcquireNextImage;
 static PFN_vkQueuePresentKHR real_QueuePresent;
 static PFN_vkGetRefreshCycleDurationGOOGLE real_GetRefreshCycleDuration;
 static PFN_vkGetPastPresentationTimingGOOGLE real_GetPastPresentationTiming;
+#else
+/* The swapchain is Mesa's own here, and our entry points at the end of this file come before its. */
+#define real_CreateSwapchain    wsi_CreateSwapchainKHR
+#define real_DestroySwapchain   wsi_DestroySwapchainKHR
+#define real_GetSwapchainImages wsi_GetSwapchainImagesKHR
+#define real_QueuePresent       wsi_QueuePresentKHR
+
+static VkResult
+real_AcquireNextImage(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
+                      VkSemaphore semaphore, VkFence fence, uint32_t *index)
+{
+   const VkAcquireNextImageInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR,
+      .swapchain = swapchain,
+      .timeout = timeout,
+      .semaphore = semaphore,
+      .fence = fence,
+      .deviceMask = 1,
+   };
+   return wsi_AcquireNextImage2KHR(device, &info, index);
+}
+
+/* The compositor's rate is not known here: PANVK_G2_REFRESH says what it is. */
+static VkResult
+real_GetRefreshCycleDuration(VkDevice device, VkSwapchainKHR swapchain,
+                             VkRefreshCycleDurationGOOGLE *cycle)
+{
+   cycle->refreshDuration = 1000000000ull / fg_refresh();
+   return VK_SUCCESS;
+}
+#endif
 
 static struct fg_swapchain *
 fg_find(VkSwapchainKHR handle)
@@ -247,6 +289,7 @@ fg_find(VkSwapchainKHR handle)
    return found;
 }
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
 /* Not in our system/window.h. Android 17's loader connects with it instead of API_CONNECT: the API
  * and three flags, all of them int. */
 #define FG_WINDOW_API_CONNECT_WITH_LISTENER 57
@@ -383,6 +426,49 @@ fg_show_from(struct fg_swapchain *sc, int64_t time)
 {
    native_window_set_buffers_timestamp(sc->window, time);
 }
+#else
+#define NATIVE_WINDOW_TIMESTAMP_AUTO INT64_MIN
+
+static int
+fg_ask_refresh(VkSurfaceKHR surface, float fps)
+{
+   return 0;
+}
+
+/* gamescope is told how to show a present just before it, and forgets it with that present: its layer says it once for
+ * the application's frame, which the generated one would use up. The application's frame then replaces the generated
+ * one before that was ever shown. So both are given a turn of their own, the application's half a frame later. */
+static void
+fg_gamescope_generated(struct fg_swapchain *sc, int64_t now)
+{
+   uint32_t pair;
+   uint64_t shown;
+   if (wsi_wayland_gamescope_shown(sc->handle, &pair, &shown) && pair != sc->shown_pair) {
+      sc->shown_pair = pair;
+      const int64_t after = (int64_t)shown - sc->pair_ns[pair % ARRAY_SIZE(sc->pair_ns)];
+      if (sc->pair - pair < ARRAY_SIZE(sc->pair_ns) && after > 0 && after < 100000000ll)
+         sc->shown_after_ns = sc->shown_after_ns ? (sc->shown_after_ns * 3 + after) / 4 : after;
+   }
+   sc->pair = sc->pair % 0xffffff + 1;
+   sc->pair_ns[sc->pair % ARRAY_SIZE(sc->pair_ns)] = now;
+   wsi_wayland_gamescope_next(sc->handle, sc->pair, 0);
+}
+
+static void
+fg_gamescope_own(struct fg_swapchain *sc, int64_t now)
+{
+   /* The refresh nearest to the middle. No time before the first generated frame was seen on screen: one held too long
+    * is dropped for the next pair. */
+   const int64_t half = (int64_t)(sc->interval_ns / 2) - (int64_t)(sc->refresh_ns / 2);
+   wsi_wayland_gamescope_next(sc->handle, 0, sc->shown_after_ns && half > 0 ? now + sc->shown_after_ns + half : 0);
+}
+
+/* No window, so no swapchain is ever paced. */
+static void
+fg_show_from(struct fg_swapchain *sc, int64_t time)
+{
+}
+#endif
 
 /* The loader destroys a retired swapchain's images: neither they nor its window, which the next
  * swapchain may use already, can be touched again. */
@@ -474,6 +560,7 @@ fg_watch_refresh(struct fg_swapchain *sc)
    sc->last_watch_ns = now;
 }
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
 /* An application that asked for frames as soon as possible, torn or not, is left alone. */
 static void
 fg_add_paced(VkDevice device, VkSurfaceKHR surface, VkSwapchainKHR swapchain, VkPresentModeKHR mode)
@@ -586,12 +673,35 @@ fg_pace(struct fg_swapchain *sc, VkPresentTimeGOOGLE *time)
    }
 }
 
+/* What a swapchain may be created with and still get generated frames. */
+#define FG_SWAPCHAIN_FLAGS 0
+#else
+#define FG_SWAPCHAIN_FLAGS                                                                         \
+   (VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR |                                                    \
+    VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_KHR |                                        \
+    VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR |         \
+    VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT)
+#endif
+
+/* gamescope's layer asks for MAILBOX whatever the application wanted, and has the compositor itself show
+ * every frame of a FIFO swapchain. With FIFO here as well the application would wait twice. */
+static bool
+fg_compositor_queues(VkPresentModeKHR mode)
+{
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   return false;
+#else
+   return mode == VK_PRESENT_MODE_MAILBOX_KHR && getenv("GAMESCOPE_WAYLAND_DISPLAY");
+#endif
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 fg_CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info,
                    const VkAllocationCallbacks *alloc, VkSwapchainKHR *swapchain)
 {
    const int mode = fg_mode();
-   const bool usable = mode >= FG_REPEAT && info->imageArrayLayers == 1 && !info->flags &&
+   const bool usable = mode >= FG_REPEAT && info->imageArrayLayers == 1 &&
+                       !(info->flags & ~FG_SWAPCHAIN_FLAGS) &&
                        (info->presentMode == VK_PRESENT_MODE_FIFO_KHR ||
                         info->presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR ||
                         info->presentMode == VK_PRESENT_MODE_MAILBOX_KHR ||
@@ -610,12 +720,18 @@ fg_CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info,
              usable ? "" : overlay ? ", only the overlay" : ", left as it is");
    if (!usable && !overlay) {
       result = real_CreateSwapchain(device, info, alloc, swapchain);
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
       if (result == VK_SUCCESS && fg_pace_mode() != FG_PACE_OFF)
          fg_add_paced(device, info->surface, *swapchain, info->presentMode);
+#endif
       return result;
    }
 
    VkSwapchainCreateInfoKHR ours = *info;
+#ifndef VK_USE_PLATFORM_ANDROID_KHR
+   /* We make views of the images before the application has acquired them. */
+   ours.flags &= ~VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_KHR;
+#endif
    if (usable) {
       ours.minImageCount += FG_EXTRA_IMAGES;
       /* LSFG copies the frames in and out, and falls back to interpolation without its DLL. */
@@ -626,7 +742,8 @@ fg_CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info,
                             ? VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
                             : VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
       /* Both frames of a pair are queued together: only FIFO shows each of them. */
-      ours.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+      if (!fg_compositor_queues(info->presentMode))
+         ours.presentMode = VK_PRESENT_MODE_FIFO_KHR;
    }
    /* The overlay is copied in. */
    if (overlay)
@@ -1192,12 +1309,18 @@ fg_generate(struct fg_swapchain *sc, VkQueue queue, const VkPresentInfoKHR *info
    if (sc->paced)
       fg_show_from(sc, soonest);
    const int64_t t1 = os_time_get_nano();
+#ifndef VK_USE_PLATFORM_ANDROID_KHR
+   fg_gamescope_generated(sc, t0);
+#endif
    const VkResult first = real_QueuePresent(queue, &generated);
    VkPresentInfoKHR real = *info;
    real.waitSemaphoreCount = 1;
    real.pWaitSemaphores = &slot->drawn_real;
    if (sc->paced)
       fg_show_from(sc, soonest + sc->interval_ns / 2);
+#ifndef VK_USE_PLATFORM_ANDROID_KHR
+   fg_gamescope_own(sc, t0);
+#endif
    *result = real_QueuePresent(queue, &real);
    const int64_t t2 = os_time_get_nano();
    fg_watch_held(sc, t2, t2 - t1);
@@ -1337,7 +1460,7 @@ fg_hud_update(struct fg_swapchain *sc, int64_t now)
    const double fps = frames / secs;
    char text[160];
    int n = generated ? snprintf(text, sizeof(text), "FPS %.1f > %.1f\n", fps, (frames + generated) / secs)
-                     : snprintf(text, sizeof(text), "FPS %.1f\n", fps);
+                     : snprintf(text, sizeof(text), "FPS %.1f%s\n", fps, sc->generate ? " FG OFF" : "");
    if (fg_hud_level() >= 2) {
       n += snprintf(text + n, sizeof(text) - n, "FRAME %.1f MS MAX %.1f\n", frames ? time / 1e6 / frames : 0.0,
                     sc->hud_max_ns / 1e6);
@@ -1358,6 +1481,7 @@ fg_hud_update(struct fg_swapchain *sc, int64_t now)
    sc->hud_max_ns = 0;
 }
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
 /* The application's own calls: how long the screen keeps it waiting. */
 static VKAPI_ATTR VkResult VKAPI_CALL
 fg_AcquireNextImage(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
@@ -1370,6 +1494,7 @@ fg_AcquireNextImage(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
       p_atomic_add(&sc->window_waiting_ns, os_time_get_nano() - t0);
    return result;
 }
+#endif
 
 static VKAPI_ATTR VkResult VKAPI_CALL
 fg_QueuePresent(VkQueue queue, const VkPresentInfoKHR *info)
@@ -1397,6 +1522,7 @@ fg_QueuePresent(VkQueue queue, const VkPresentInfoKHR *info)
    VkResult result;
    panvk_g2_limit_present();
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
    VkPresentTimeGOOGLE time;
    const VkPresentTimesInfoGOOGLE times = {
       .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE,
@@ -1421,6 +1547,7 @@ fg_QueuePresent(VkQueue queue, const VkPresentInfoKHR *info)
          fg_retire(sc);
       return result;
    }
+#endif
    if (sc->generate && !sc->failed)
       fg_watch_refresh(sc);
    const int64_t t0 = os_time_get_nano();
@@ -1446,6 +1573,53 @@ fg_QueuePresent(VkQueue queue, const VkPresentInfoKHR *info)
    return result;
 }
 
+#ifndef VK_USE_PLATFORM_ANDROID_KHR
+static bool
+fg_active(void)
+{
+   return fg_mode() > FG_OFF || fg_hud_level();
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
+                         const VkAllocationCallbacks *alloc, VkSwapchainKHR *swapchain)
+{
+   return fg_active() ? fg_CreateSwapchain(device, info, alloc, swapchain)
+                      : wsi_CreateSwapchainKHR(device, info, alloc, swapchain);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks *alloc)
+{
+   if (fg_active())
+      fg_DestroySwapchain(device, swapchain, alloc);
+   else
+      wsi_DestroySwapchainKHR(device, swapchain, alloc);
+}
+
+/* vkAcquireNextImageKHR comes here too. */
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_AcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR *info, uint32_t *index)
+{
+   if (!fg_active())
+      return wsi_AcquireNextImage2KHR(device, info, index);
+   const int64_t t0 = os_time_get_nano();
+   const VkResult result = wsi_AcquireNextImage2KHR(device, info, index);
+   struct fg_swapchain *sc = fg_find(info->swapchain);
+   if (sc)
+      p_atomic_add(&sc->window_waiting_ns, os_time_get_nano() - t0);
+   return result;
+}
+
+VkResult
+panvk_g2_framegen_present(VkQueue queue, const VkPresentInfoKHR *info)
+{
+   if (fg_active())
+      return fg_QueuePresent(queue, info);
+   panvk_g2_limit_present();
+   return wsi_QueuePresentKHR(queue, info);
+}
+#else
 /* The loader's table (frameworks/native/vulkan/libvulkan/driver_gen.cpp, g_proc_hooks):
  * struct { const char *name; enum type; enum extension; PFN proc; PFN checked_proc; }. */
 struct loader_entry {
@@ -1574,3 +1748,4 @@ missing:
 out:
    pthread_mutex_unlock(&lock);
 }
+#endif

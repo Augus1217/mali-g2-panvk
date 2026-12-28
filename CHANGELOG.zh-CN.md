@@ -2,6 +2,15 @@
 
 [English](CHANGELOG.md)
 
+## [0.1.0-preview.4](../../releases/tag/v0.1.0-preview.4) - 2026-12-28
+
+- DroidDeck：Steam 里的游戏也有性能浮层和补帧。
+- DroidDeck：驱动读取 O3 驱动助手的设置。
+
+## O3 驱动助手 0.12 - 2026-12-28
+
+- 新增 DroidDeck 设置页，用于 Steam 里启动的游戏。
+
 ## O3 驱动助手 0.11 - 2026-12-28
 
 - 界面支持中文和英文，跟随系统语言。

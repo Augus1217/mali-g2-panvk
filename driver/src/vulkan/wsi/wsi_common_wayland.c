@@ -46,6 +46,7 @@
 #include "fifo-v1-client-protocol.h"
 #include "commit-timing-v1-client-protocol.h"
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
+#include "gamescope-swapchain-client-protocol.h"
 #include "presentation-time-client-protocol.h"
 #include "linux-drm-syncobj-v1-client-protocol.h"
 #include "tearing-control-v1-client-protocol.h"
@@ -129,6 +130,7 @@ struct wsi_wl_display {
    struct wp_fifo_manager_v1 *fifo_manager;
    struct wp_commit_timing_manager_v1 *commit_timing_manager;
    bool no_timestamps;
+   struct gamescope_swapchain_factory_v2 *gamescope_factory;
 
    struct wsi_wayland *wsi_wl;
 
@@ -193,6 +195,12 @@ struct wsi_wl_surface {
    struct zwp_linux_dmabuf_feedback_v1 *wl_dmabuf_feedback;
    struct dmabuf_feedback dmabuf_feedback, pending_dmabuf_feedback;
    struct vk_instance *instance;
+
+   /* See wsi_wayland_gamescope_next(). It lives as long as the surface: destroying it makes gamescope forget which
+    * window the surface belongs to. */
+   struct gamescope_swapchain *gamescope;
+   uint32_t gamescope_id;
+   uint64_t gamescope_time;
 };
 
 struct wsi_wl_swapchain {
@@ -1547,6 +1555,9 @@ registry_handle_global(void *data, struct wl_registry *registry,
               strcmp(interface, wp_commit_timing_manager_v1_interface.name) == 0) {
       display->commit_timing_manager =
          wl_registry_bind(registry, name, &wp_commit_timing_manager_v1_interface, 1);
+   } else if (strcmp(interface, gamescope_swapchain_factory_v2_interface.name) == 0) {
+      display->gamescope_factory =
+         wl_registry_bind(registry, name, &gamescope_swapchain_factory_v2_interface, 1);
    }
 
    if (strcmp(interface, wp_color_manager_v1_interface.name) == 0) {
@@ -1606,6 +1617,8 @@ wsi_wl_display_finish(struct wsi_wl_display *display)
       wp_fifo_manager_v1_destroy(display->fifo_manager);
    if (display->commit_timing_manager)
       wp_commit_timing_manager_v1_destroy(display->commit_timing_manager);
+   if (display->gamescope_factory)
+      gamescope_swapchain_factory_v2_destroy(display->gamescope_factory);
    if (display->tearing_control_manager)
       wp_tearing_control_manager_v1_destroy(display->tearing_control_manager);
    if (display->color_manager)
@@ -2326,6 +2339,9 @@ wsi_wl_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
       dmabuf_feedback_fini(&wsi_wl_surface->dmabuf_feedback);
       dmabuf_feedback_fini(&wsi_wl_surface->pending_dmabuf_feedback);
    }
+
+   if (wsi_wl_surface->gamescope)
+      gamescope_swapchain_destroy(wsi_wl_surface->gamescope);
 
    loader_wayland_surface_destroy(&wsi_wl_surface->wayland_surface);
 
@@ -3805,6 +3821,72 @@ wsi_wl_swapchain_chain_free(struct wsi_wl_swapchain *chain,
       wp_commit_timer_v1_destroy(chain->commit_timer);
 
    wsi_swapchain_finish(&chain->base);
+}
+
+/* The game's own layer has an object for the surface too, and gamescope tells every one of them about every present
+ * with an id. This bit marks ours. */
+#define GAMESCOPE_OUR_ID 0x80000000u
+
+static void
+gamescope_past_present_timing(void *data, struct gamescope_swapchain *swapchain, uint32_t id,
+                              uint32_t desired_hi, uint32_t desired_lo, uint32_t actual_hi, uint32_t actual_lo,
+                              uint32_t earliest_hi, uint32_t earliest_lo, uint32_t margin_hi, uint32_t margin_lo)
+{
+   struct wsi_wl_surface *surface = data;
+   if (id & GAMESCOPE_OUR_ID && id != GAMESCOPE_OUR_ID) {
+      surface->gamescope_id = id & ~GAMESCOPE_OUR_ID;
+      surface->gamescope_time = (uint64_t)actual_hi << 32 | actual_lo;
+   }
+}
+
+static void
+gamescope_refresh_cycle(void *data, struct gamescope_swapchain *swapchain, uint32_t hi, uint32_t lo)
+{
+}
+
+static void
+gamescope_retired(void *data, struct gamescope_swapchain *swapchain)
+{
+}
+
+static const struct gamescope_swapchain_listener gamescope_listener = {
+   .past_present_timing = gamescope_past_present_timing,
+   .refresh_cycle = gamescope_refresh_cycle,
+   .retired = gamescope_retired,
+};
+
+bool
+wsi_wayland_gamescope_next(VkSwapchainKHR _swapchain, uint32_t id, uint64_t time)
+{
+   VK_FROM_HANDLE(wsi_swapchain, swapchain, _swapchain);
+   if (swapchain->queue_present != wsi_wl_swapchain_queue_present)
+      return false;
+   struct wsi_wl_surface *surface = ((struct wsi_wl_swapchain *)swapchain)->wsi_wl_surface;
+   if (!surface->gamescope) {
+      if (!surface->display->gamescope_factory)
+         return false;
+      surface->gamescope = gamescope_swapchain_factory_v2_create_swapchain(surface->display->gamescope_factory,
+                                                                          surface->wayland_surface.wrapper);
+      if (!surface->gamescope)
+         return false;
+      gamescope_swapchain_add_listener(surface->gamescope, &gamescope_listener, surface);
+   }
+   /* Both hold for one commit only. */
+   gamescope_swapchain_set_present_mode(surface->gamescope, VK_PRESENT_MODE_FIFO_KHR);
+   gamescope_swapchain_set_present_time(surface->gamescope, id | GAMESCOPE_OUR_ID, time >> 32, time & 0xffffffff);
+   return true;
+}
+
+bool
+wsi_wayland_gamescope_shown(VkSwapchainKHR _swapchain, uint32_t *id, uint64_t *time)
+{
+   VK_FROM_HANDLE(wsi_swapchain, swapchain, _swapchain);
+   if (swapchain->queue_present != wsi_wl_swapchain_queue_present)
+      return false;
+   const struct wsi_wl_surface *surface = ((struct wsi_wl_swapchain *)swapchain)->wsi_wl_surface;
+   *id = surface->gamescope_id;
+   *time = surface->gamescope_time;
+   return *id;
 }
 
 static VkResult

@@ -2,6 +2,15 @@
 
 [简体中文](CHANGELOG.zh-CN.md)
 
+## [0.1.0-preview.4](../../releases/tag/v0.1.0-preview.4) - 2026-12-28
+
+- DroidDeck: the frame rate overlay and frame generation work in the games started in Steam.
+- DroidDeck: the driver reads the settings of O3 Driver Assistant.
+
+## O3 Driver Assistant 0.12 - 2026-12-28
+
+- Settings for DroidDeck, for the games started in Steam.
+
 ## O3 Driver Assistant 0.11 - 2026-12-28
 
 - The app is in English and Chinese, and follows the system language.

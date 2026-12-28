@@ -25,6 +25,7 @@ if with_platform_wayland
   links_vulkan_wsi += libloader_wayland_helper
   files_vulkan_wsi += wp_files['linux-drm-syncobj-v1']
   files_vulkan_wsi += wp_files['color-management-v1']
+  files_vulkan_wsi += mod_wl.scan_xml(files('gamescope-swapchain.xml'), include_core_only : false)
 endif
 
 if with_platform_windows

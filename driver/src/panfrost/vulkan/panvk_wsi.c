@@ -15,7 +15,7 @@
 #include "panvk_instance.h"
 #include "panvk_physical_device.h"
 #include "panvk_entrypoints.h"
-#include "panvk_g2_limit.h"
+#include "panvk_g2_framegen.h"
 #include "panvk_g2_trace.h"
 
 #include "kmod/kbase_kmod.h"
@@ -101,13 +101,12 @@ panvk_wsi_finish(struct panvk_physical_device *physical_device)
 /* The end of a frame, for PANVK_KBASE_INFLIGHT_FRAMES. Android counts it in
  * QueueSignalReleaseImageANDROID. Without the count an application that submits three times a
  * frame was held to two submissions in flight: it waited for its previous frame before it could
- * send the next, and CPU and GPU took turns. Android has PANVK_G2_FPS_LIMIT in its own present
- * (panvk_g2_framegen.c). */
+ * send the next, and CPU and GPU took turns. PANVK_G2_FPS_LIMIT,
+ * the overlay and frame generation are in panvk_g2_framegen.c. */
 VKAPI_ATTR VkResult VKAPI_CALL
 panvk_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
 {
-   panvk_g2_limit_present();
-   const VkResult result = wsi_QueuePresentKHR(_queue, pPresentInfo);
+   const VkResult result = panvk_g2_framegen_present(_queue, pPresentInfo);
 
    panvk_g2_present_tick();
    return result;
