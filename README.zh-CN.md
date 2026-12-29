@@ -49,7 +49,7 @@ Arm Mali-G2-Ultra-NX（Valhall v15）的 Vulkan 驱动，用于原厂 Android �
 
 尚未在实机上测试，试用前请先存好东西。
 
-在 [XRing O1 Experimental 1](../../releases/tag/v0.1.0-o1-experimental.1) 下载，步骤和上面一样，DroidDeck 用 `PanVK-XRing-O1-Experimental1-Pair.zip`，其他 Android 应用用 `PanVK-XRing-O1-Experimental1-Android.zip`。
+在 [XRing O1 Experimental 2](../../releases/tag/v0.1.0-o1-experimental.2) 下载，步骤和上面一样，DroidDeck 用 `PanVK-XRing-O1-Experimental2-Pair.zip`，其他 Android 应用用 `PanVK-XRing-O1-Experimental2-Android.zip`。
 
 试过的话，请在 [Issues](../../issues) 告诉我们设备型号、用的应用或游戏、看到了什么，有日志请附上。
 

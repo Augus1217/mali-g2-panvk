@@ -49,7 +49,7 @@ If a game gets slower, try turning [early depth testing](docs/settings.md) off.
 
 Not yet tested on a real device; save your work before you try it.
 
-Download it from [XRing O1 Experimental 1](../../releases/tag/v0.1.0-o1-experimental.1). The steps are the same as above, with `PanVK-XRing-O1-Experimental1-Pair.zip` for DroidDeck and `PanVK-XRing-O1-Experimental1-Android.zip` for other Android apps.
+Download it from [XRing O1 Experimental 2](../../releases/tag/v0.1.0-o1-experimental.2). The steps are the same as above, with `PanVK-XRing-O1-Experimental2-Pair.zip` for DroidDeck and `PanVK-XRing-O1-Experimental2-Android.zip` for other Android apps.
 
 If you try it, please tell us in an [issue](../../issues): your device, the app or game, what you saw, and a log if you have one.
 

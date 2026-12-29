@@ -2,6 +2,10 @@
 
 [简体中文](CHANGELOG.zh-CN.md)
 
+## [0.1.0-o1-experimental.2](../../releases/tag/v0.1.0-o1-experimental.2) - 2026-12-29
+
+- XRing O1: fixed the driver failing to start on the Xiaomi Pad 7S Pro.
+
 ## [0.1.0-preview.4](../../releases/tag/v0.1.0-preview.4) - 2026-12-28
 
 - DroidDeck: the frame rate overlay and frame generation work in the games started in Steam.

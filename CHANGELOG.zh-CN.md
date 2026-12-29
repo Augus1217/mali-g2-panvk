@@ -2,6 +2,10 @@
 
 [English](CHANGELOG.md)
 
+## [0.1.0-o1-experimental.2](../../releases/tag/v0.1.0-o1-experimental.2) - 2026-12-29
+
+- 玄戒 O1：修正小米平板 7S Pro 上驱动启动失败。
+
 ## [0.1.0-preview.4](../../releases/tag/v0.1.0-preview.4) - 2026-12-28
 
 - DroidDeck：Steam 里的游戏也有性能浮层和补帧。
