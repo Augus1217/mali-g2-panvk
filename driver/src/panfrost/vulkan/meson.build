@@ -232,7 +232,16 @@ if with_platform_wayland
   panvk_deps += dep_wayland_client
 endif
 
+frayxel_cpp = []
 if with_platform_android
+  if get_option('panvk-g2-frayxel')
+    libpanvk_files += files('frayxel/core/vk.cpp', 'panvk_g2_frayxel.c')
+    panvk_flags += '-DPANVK_G2_FRAYXEL=1'
+    frayxel_cpp = ['-DPANVK_G2_FRAYXEL=1', '-DFX_AUTO_PAN', '-fexceptions', '-Wno-missing-field-initializers']
+    foreach dir : ['frayxel', 'frayxel/include', 'frayxel/platform']
+      frayxel_cpp += '-I' + (meson.current_source_dir() / dir)
+    endforeach
+  endif
   libpanvk_files += files('panvk_android.c')
 endif
 
@@ -291,6 +300,7 @@ libvulkan_panfrost = shared_library(
     idep_libpoly,
   ],
   c_args : [no_override_init_args, panvk_flags, soong_compat_c_args],
+  cpp_args : frayxel_cpp,
   link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id],
   link_depends: vulkan_icd_link_depends,
   gnu_symbol_visibility : 'hidden',

@@ -629,6 +629,8 @@ linear_ctx *linear_context_with_opts(void *ralloc_ctx, const linear_opts *opts);
  */
 void *linear_zalloc_child(linear_ctx *ctx, unsigned size) MALLOCLIKE;
 
+void linear_reset_context(linear_ctx *ctx);
+
 /**
  * Free a linear context. This will free all child nodes too.
  * Alternatively, freeing the ralloc parent will also free

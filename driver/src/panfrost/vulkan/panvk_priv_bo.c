@@ -14,6 +14,7 @@
 #include "panvk_device.h"
 #include "panvk_priv_bo.h"
 
+#include "kmod/kbase_kmod.h"
 #include "kmod/pan_kmod.h"
 #include "pan_props.h"
 
@@ -60,8 +61,11 @@ panvk_priv_bo_create(struct panvk_device *dev, uint64_t size, uint32_t flags,
                 " MiB", (uint64_t)pan_kmod_bo_size(bo), flags, total >> 20);
 
    if (!(flags & PAN_KMOD_BO_FLAG_NO_MMAP)) {
-      priv_bo->addr.host =
-         pan_kmod_bo_mmap(bo, PROT_READ | PROT_WRITE, MAP_SHARED, NULL);
+      priv_bo->addr.host = pan_kmod_kbase_bo_host(bo);
+      priv_bo->host_is_bo = priv_bo->addr.host != NULL;
+      if (!priv_bo->host_is_bo)
+         priv_bo->addr.host =
+            pan_kmod_bo_mmap(bo, PROT_READ | PROT_WRITE, MAP_SHARED, NULL);
       if (priv_bo->addr.host == MAP_FAILED) {
          result = panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
          goto err_put_bo;
@@ -122,7 +126,7 @@ err_return_va:
    }
 
 err_munmap_bo:
-   if (priv_bo->addr.host) {
+   if (priv_bo->addr.host && !priv_bo->host_is_bo) {
       ret = os_munmap(priv_bo->addr.host, pan_kmod_bo_size(bo));
       assert(!ret);
    }
@@ -182,7 +186,7 @@ panvk_priv_bo_destroy(struct panvk_priv_bo *priv_bo)
       panvk_as_free(dev, op.va.start, op.va.size);
    }
 
-   if (priv_bo->addr.host) {
+   if (priv_bo->addr.host && !priv_bo->host_is_bo) {
       ret = os_munmap(priv_bo->addr.host, pan_kmod_bo_size(priv_bo->bo));
       assert(!ret);
    }

@@ -927,6 +927,13 @@ option(
 )
 
 option(
+  'panvk-g2-frayxel',
+  type : 'boolean',
+  value : false,
+  description : 'Android PanVK Frayxel 2x frame generation'
+)
+
+option(
   'panvk-g2-lsfg',
   type : 'boolean',
   value : false,

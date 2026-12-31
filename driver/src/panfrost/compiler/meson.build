@@ -3,6 +3,7 @@
 
 libpanfrost_compiler_files = files(
   'pan_compiler.c',
+  'pan_nir_g2_guarded_ssbo.c',
   'pan_compiler.h',
   'pan_nir_collect_varyings.c',
   'pan_nir_fuse_io_cvt.c',

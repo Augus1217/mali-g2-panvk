@@ -12,6 +12,8 @@
 
 struct util_format_description;
 
+bool pan_nir_g2_guarded_ssbo_vec2(nir_shader *shader);
+
 /* Where the driver keeps the number of samples in the array of sample positions it gives the
  * hardware (lib/pan_samples.c): after the positions and the origin */
 #define PAN_SAMPLE_POSITIONS_COUNT_OFFSET (33 * 4)

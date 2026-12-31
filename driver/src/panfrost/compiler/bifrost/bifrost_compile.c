@@ -5751,6 +5751,180 @@ bi_opt_reuse_tls_fills(bi_context *ctx)
 }
 
 static bool
+g2_tls_store(const bi_instr *I)
+{
+   return !I->nr_dests && va_direct_tls_words(I) == 1 && !I->flow &&
+          I->src[0].type == BI_INDEX_REGISTER &&
+          bi_is_value_equiv(I->src[0], bi_register(I->src[0].value));
+}
+
+static bool
+g2_tls_store_movable(bi_instr *I)
+{
+   if (I->flow)
+      return false;
+   if (g2_reorderable_alu(I, true))
+      return true;
+   switch (I->op) {
+   case BI_OPCODE_LD_PKA_I8:
+   case BI_OPCODE_LD_PKA_I16:
+   case BI_OPCODE_LD_PKA_I24:
+   case BI_OPCODE_LD_PKA_I32:
+   case BI_OPCODE_LD_PKA_I48:
+   case BI_OPCODE_LD_PKA_I64:
+   case BI_OPCODE_LD_PKA_I96:
+   case BI_OPCODE_LD_PKA_I128:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+g2_pack_tls_store_run(bi_context *ctx, bi_block *block, bi_instr *tail, uint64_t live)
+{
+   bi_instr *stores[4] = {tail};
+   unsigned count = 1, chosen = 0, base = 0, distance = 0;
+   uint64_t busy = live;
+   if (pan_g2_preload_direct())
+      busy |= BITFIELD64_BIT(1);
+   for (bi_instr *I = tail; ; I = bi_prev_op(I)) {
+      busy |= bi_instr_read_mask(I, false) | bi_instr_write_mask(I);
+      if (I != tail && g2_tls_store(I)) {
+         if ((I->byte_offset >> 4) != (tail->byte_offset >> 4) ||
+             I->byte_offset != tail->byte_offset - (int)count * 4)
+            break;
+         stores[count++] = I;
+         uint64_t available = BITFIELD64_MASK(ctx->info.work_reg_count) & ~busy;
+         uint64_t starts = available & UINT64_C(0x5555555555555555);
+         for (unsigned n = 1; n < count; ++n)
+            starts &= available >> n;
+         if (starts) {
+            chosen = count;
+            base = ffsll(starts) - 1;
+         }
+         if (count == ARRAY_SIZE(stores))
+            break;
+      } else if (I != tail && !g2_tls_store_movable(I)) {
+         break;
+      }
+      if (++distance == 24 || I->link.prev == &block->instructions)
+         break;
+   }
+   if (!chosen)
+      return false;
+   const int offset = tail->byte_offset - (chosen - 1) * 4;
+   for (unsigned n = 0; n < chosen; ++n) {
+      bi_instr *I = stores[n];
+      bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
+      bi_mov_i32_to(&b, bi_register(base + chosen - 1 - n), I->src[0]);
+      if (n)
+         bi_remove_instruction(I);
+   }
+   const enum bi_opcode op[] = {BI_OPCODE_STORE_I32, BI_OPCODE_STORE_I64,
+                                BI_OPCODE_STORE_I96, BI_OPCODE_STORE_I128};
+   tail->op = op[chosen - 1];
+   tail->src[0] = bi_register(base);
+   tail->byte_offset = offset;
+   return true;
+}
+
+bool
+bi_opt_pack_tls_stores(bi_context *ctx)
+{
+   bool progress = false;
+   bi_postra_liveness(ctx);
+   bi_foreach_block(ctx, block) {
+      uint64_t live = block->reg_live_out;
+      bi_foreach_instr_in_block_rev(block, I) {
+         if (g2_tls_store(I))
+            progress |= g2_pack_tls_store_run(ctx, block, I, live);
+         live = bi_postra_liveness_ins(live, I);
+      }
+   }
+   return progress;
+}
+
+static bool
+g2_tls_load(const bi_instr *I)
+{
+   return I->nr_dests == 1 && va_direct_tls_words(I) == 1 && !I->flow &&
+          I->dest[0].type == BI_INDEX_REGISTER &&
+          bi_is_value_equiv(I->dest[0], bi_register(I->dest[0].value));
+}
+
+static bool
+g2_pack_tls_load_run(bi_context *ctx, bi_block *block, bi_instr *tail, uint64_t live)
+{
+   bi_instr *loads[4] = {tail};
+   unsigned count = 1, chosen = 0, base = 0, distance = 0;
+   uint64_t busy = live;
+   for (bi_instr *I = tail; ; I = bi_prev_op(I)) {
+      if (bi_is_branch(I) || bi_is_scheduling_barrier(I) || I->flow)
+         break;
+      busy |= bi_instr_read_mask(I, false) | bi_instr_write_mask(I);
+      if (I != tail && g2_tls_load(I)) {
+         if ((I->byte_offset >> 4) == (tail->byte_offset >> 4) &&
+             I->byte_offset == tail->byte_offset - (int)count * 4) {
+            loads[count++] = I;
+            uint64_t available = BITFIELD64_MASK(ctx->info.work_reg_count) & ~busy;
+            uint64_t starts = available & UINT64_C(0x5555555555555555);
+            for (unsigned n = 1; n < count; ++n)
+               starts &= available >> n;
+            if (starts) {
+               chosen = count;
+               base = ffsll(starts) - 1;
+            }
+            if (count == ARRAY_SIZE(loads))
+               break;
+         }
+      } else if (I != tail && !(I->nr_dests && va_direct_tls_words(I)) &&
+                 !g2_tls_store_movable(I)) {
+         break;
+      }
+      if (++distance == 24 || I->link.prev == &block->instructions)
+         break;
+   }
+   if (!chosen)
+      return false;
+   bi_instr *first = loads[chosen - 1];
+   bi_builder b = bi_init_builder(ctx, bi_after_instr(first));
+   bi_mov_i32_to(&b, first->dest[0], bi_register(base));
+   first->op = g2_tls_loads[chosen - 1];
+   first->dest[0] = bi_register(base);
+   for (unsigned n = 0; n + 1 < chosen; ++n) {
+      bi_instr *I = loads[n];
+      I->op = BI_OPCODE_MOV_I32;
+      bi_drop_srcs(I, 1);
+      I->src[0] = bi_register(base + chosen - 1 - n);
+   }
+   return true;
+}
+
+bool
+bi_opt_pack_tls_loads(bi_context *ctx)
+{
+   bool progress = false;
+   uint64_t partial = pan_g2_preload_direct() ? BITFIELD64_BIT(1) : 0;
+   bi_foreach_instr_global(ctx, I) {
+      bi_foreach_dest(I, d) {
+         if (I->dest[d].type == BI_INDEX_REGISTER && I->dest[d].swizzle != BI_SWIZZLE_H01)
+            partial |= bi_instr_write_mask(I);
+      }
+   }
+   bi_postra_liveness(ctx);
+   bi_foreach_block(ctx, block) {
+      uint64_t live = block->reg_live_out;
+      bi_foreach_instr_in_block_rev(block, I) {
+         if (g2_tls_load(I))
+            progress |= g2_pack_tls_load_run(ctx, block, I, live | partial);
+         live = bi_postra_liveness_ins(live, I);
+      }
+   }
+   return progress;
+}
+
+static bool
 g2_fetch_xy(bi_instr *I)
 {
    if (I->op != BI_OPCODE_TEX_FETCH || !I->g2_linear_fetch || I->sr_count != 2 ||
@@ -5968,6 +6142,68 @@ g2_fuse_var_tex(bi_context *ctx)
    }
 }
 
+static bool
+g2_fau_multiplier(const bi_instr *I)
+{
+   return I->op == BI_OPCODE_FMA_F32 && I->src[0].type == BI_INDEX_REGISTER &&
+          I->src[1].type == BI_INDEX_FAU && (I->src[1].value & BIR_FAU_UNIFORM) &&
+          !(I->src[1].value & BIR_FAU_IMMEDIATE);
+}
+
+static bool
+g2_cache_fau_multiplier(bi_context *ctx, bi_block *block, bi_instr *tail, uint64_t live)
+{
+   uint64_t busy = live;
+   if (ctx->stage == MESA_SHADER_FRAGMENT && pan_g2_preload_direct())
+      busy |= BITFIELD64_BIT(1);
+   bi_instr *first = NULL;
+   unsigned count = 0, reg = 0, distance = 0;
+   for (bi_instr *I = tail; ; I = bi_prev_op(I)) {
+      if (bi_is_branch(I) || bi_is_scheduling_barrier(I) || I->flow)
+         break;
+      busy |= bi_instr_read_mask(I, false) | bi_instr_write_mask(I);
+      const uint64_t available = BITFIELD64_MASK(ctx->info.work_reg_count) & ~busy;
+      if (!available)
+         break;
+      if (g2_fau_multiplier(I) && bi_is_word_equiv(I->src[1], tail->src[1])) {
+         if (++count >= 3) {
+            first = I;
+            reg = ffsll(available) - 1;
+         }
+      }
+      if (++distance == 64 || I->link.prev == &block->instructions)
+         break;
+   }
+   if (!first)
+      return false;
+   const bi_index fau = tail->src[1];
+   bi_builder b = bi_init_builder(ctx, bi_before_instr(first));
+   bi_mov_i32_to(&b, bi_register(reg), bi_strip_index(fau));
+   for (bi_instr *I = first; ; I = bi_next_op(I)) {
+      if (g2_fau_multiplier(I) && bi_is_word_equiv(I->src[1], fau))
+         bi_replace_src(I, 1, bi_register(reg));
+      if (I == tail)
+         break;
+   }
+   return true;
+}
+
+bool
+bi_opt_cache_fau_multipliers(bi_context *ctx)
+{
+   bool progress = false;
+   bi_postra_liveness(ctx);
+   bi_foreach_block(ctx, block) {
+      uint64_t live = block->reg_live_out;
+      bi_foreach_instr_in_block_rev(block, I) {
+         if (g2_fau_multiplier(I))
+            progress |= g2_cache_fau_multiplier(ctx, block, I, live);
+         live = bi_postra_liveness_ins(live, I);
+      }
+   }
+   return progress;
+}
+
 static void
 bi_opt_post_ra(bi_context *ctx)
 {
@@ -6018,6 +6254,11 @@ bi_opt_post_ra(bi_context *ctx)
        !ctx->nir->info.internal && !ctx->inputs->is_blend &&
        (pan_g2_latency() & BITFIELD_BIT(23)))
       g2_fuse_var_tex(ctx);
+
+   if (ctx->arch == 15 && !ctx->nir->info.internal && !ctx->inputs->is_blend &&
+       (ctx->stage == MESA_SHADER_FRAGMENT || ctx->stage == MESA_SHADER_COMPUTE) &&
+       (pan_g2_latency() & BITFIELD_BIT(20)))
+      bi_opt_cache_fau_multipliers(ctx);
 }
 
 /* Dead code elimination for branches at the end of a block - only one branch
@@ -6950,6 +7191,19 @@ g2_loop_hoist_better(bi_context *orig_ctx, bi_context *alt_ctx,
           g2_path_cost(alt_ctx) < g2_path_cost(orig_ctx);
 }
 
+/* Several times the longest shader of the games so far; the ones that come from a mesh shader
+ * are. */
+static bool
+g2_very_long(bi_context *ctx)
+{
+   unsigned count = 0;
+
+   bi_foreach_instr_global(ctx, I)
+      ++count;
+
+   return count > 20000;
+}
+
 /* gcm_nir: the same shader with value numbering turned on in global code
  * motion, or NULL. Merging equal values from sibling blocks makes them live across more of the
  * shader, which on some shaders costs a register step or new spills. */
@@ -6998,6 +7252,10 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
                                    slack ? 4 : 0, 0, UINT_MAX);
    }
 
+   /* One pass over a shader this long takes seconds, and whatever it draws is missing until it
+    * is compiled: take the first variant that fits, the others are a few percent better. */
+   const bool retry = ctx->arch < 15 || !g2_very_long(ctx);
+
    /* A few registers more for the allocator to lose to fragmentation are usually much
     * cheaper than letting it spill: what it spills is filled before every use, and each
     * round rebuilds the interference graph. Step up until it (almost) fits at once. Where
@@ -7011,11 +7269,12 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
       for (unsigned more = 4; more <= 28 && slack_matters; more += 4) {
          ctx = g2_try_slack(ctx, nir, inputs, binary, info, stats, idvs, offset, &info_before,
                             slack + more, 4, false);
-         if (!ctx->g2_lcra_gave_up && ctx->g2_lcra_iters <= 1)
+         if (!ctx->g2_lcra_gave_up && (ctx->g2_lcra_iters <= 1 || !retry))
             break;
       }
-      ctx = g2_try_slack(ctx, nir, inputs, binary, info, stats, idvs, offset, &info_before, 0,
-                         24, false);
+      if (retry || ctx->g2_lcra_gave_up)
+         ctx = g2_try_slack(ctx, nir, inputs, binary, info, stats, idvs, offset, &info_before,
+                            0, 24, false);
    }
    if (ctx->g2_lcra_gave_up) {
       const unsigned lat_off = ctx->g2_lat_off;
@@ -7028,7 +7287,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
    }
 
    /* No higher register step, no more spill and fill instructions, no more TLS. */
-   if (gcm_nir && ctx->stage == MESA_SHADER_FRAGMENT && !ctx->g2_lcra_gave_up) {
+   if (retry && gcm_nir && ctx->stage == MESA_SHADER_FRAGMENT && !ctx->g2_lcra_gave_up) {
       const size_t end = binary->size;
       void *first = malloc(end - offset);
       bool keep = false;
@@ -7080,8 +7339,8 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
    /* PAN_G2_ISEL2 bits 11 and 12: with what one side of a branch needs computed there. The
     * sources then live longer, so only when it costs no register step and no spill. */
    nir_shader *sunk = NULL;
-   if (ctx->arch == 15 && !inputs->is_blend && !nir->info.internal && !ctx->g2_lcra_gave_up &&
-       ctx->num_blocks > 1 &&
+   if (retry && ctx->arch == 15 && !inputs->is_blend && !nir->info.internal &&
+       !ctx->g2_lcra_gave_up && ctx->num_blocks > 1 &&
        (pan_g2_isel2() & BITFIELD_BIT(mesa_shader_stage_is_compute(ctx->stage) ? 12 : 11))) {
       bool moved = false;
 
@@ -7134,7 +7393,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
    /* Each register allocation round rebuilds the interference graph, so a shader that
     * needed many spill rounds takes seconds to compile, and the game skips its draws
     * meanwhile. Only retry the ones that were quick. */
-   if (ctx->arch >= 9 && (ctx->spills || ctx->fills) && ctx->g2_lcra_iters <= 64 &&
+   if (retry && ctx->arch >= 9 && (ctx->spills || ctx->fills) && ctx->g2_lcra_iters <= 64 &&
        g2_resched_enabled()) {
       const size_t end = binary->size;
       void *first = malloc(end - offset);
@@ -7175,7 +7434,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
       }
    }
 
-   const unsigned tight = pan_g2_ra_tight();
+   const unsigned tight = retry ? pan_g2_ra_tight() : 0;
    /* The other pre-RA schedule sometimes needs one register step less (and sometimes one
     * more): compile both and keep the one with fewer registers. */
    if (tight && ctx->arch >= 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
@@ -7240,7 +7499,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
 
    /* PAN_G2_LATENCY bits 5 and 6: texture and memory reads that do not depend on each other go
     * out together. Kept when it costs no spill and no higher register step. */
-   if (ctx->arch >= 15 && !inputs->is_blend && !ctx->g2_lcra_gave_up &&
+   if (retry && ctx->arch >= 15 && !inputs->is_blend && !ctx->g2_lcra_gave_up &&
        ctx->g2_lat_candidate &&
        ((mesa_shader_stage_is_compute(ctx->stage) && (pan_g2_latency() & BITFIELD_BIT(5))) ||
         (ctx->stage == MESA_SHADER_FRAGMENT && (pan_g2_latency() & BITFIELD_BIT(6))))) {
@@ -7291,14 +7550,14 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
       }
    }
 
-   if (ctx->arch == 15 && ctx->stage == MESA_SHADER_COMPUTE &&
+   if (retry && ctx->arch == 15 && ctx->stage == MESA_SHADER_COMPUTE &&
        ctx->g2_ssa_slack && ctx->g2_demand > BI_MAX_REGS &&
        ctx->g2_lcra_iters <= 1 && ctx->spills && ctx->fills &&
        (pan_g2_spill() & 2))
       ctx = g2_try_slack(ctx, nir, inputs, binary, info, stats, idvs, offset, &info_before,
                          0, 1, true);
 
-   if (gcm_nir && ctx->stage == MESA_SHADER_COMPUTE && !ctx->g2_lcra_gave_up &&
+   if (retry && gcm_nir && ctx->stage == MESA_SHADER_COMPUTE && !ctx->g2_lcra_gave_up &&
        !ctx->spills && !ctx->fills) {
       assert(offset == 0 && idvs == BI_IDVS_NONE);
       struct pan_shader_info orig = *info;

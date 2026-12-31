@@ -8,6 +8,7 @@
 #include "panvk_device.h"
 #include "panvk_image.h"
 #include "panvk_entrypoints.h"
+#include "panvk_g2_framegen.h"
 #include "panvk_g2_trace.h"
 #include "panvk_physical_device.h"
 
@@ -219,6 +220,14 @@ panvk_android_create_gralloc_image(VkDevice device,
 {
    VK_FROM_HANDLE(panvk_device, dev, device);
    VkResult result;
+
+   /* The overlay is copied in. */
+   VkImageCreateInfo with_overlay;
+   if (panvk_g2_overlay_on() && vk_find_struct_const(pCreateInfo->pNext, NATIVE_BUFFER_ANDROID)) {
+      with_overlay = *pCreateInfo;
+      with_overlay.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      pCreateInfo = &with_overlay;
+   }
 
    struct panvk_image *img =
       vk_image_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*img));
@@ -809,6 +818,13 @@ panvk_QueueSignalReleaseImageANDROID(VkQueue queue, uint32_t waitSemaphoreCount,
    const int64_t enter_ns = panvk_g2_diagnostics ? os_time_get_nano() : 0;
    panvk_g2_adpf_frame();
    panvk_g2_present_tick();
+
+   VkSemaphore drawn;
+   const VkResult overlay = panvk_g2_overlay_release(queue, image, &waitSemaphoreCount, &pWaitSemaphores, &drawn);
+   if (overlay != VK_SUCCESS) {
+      *pNativeFenceFd = -1;
+      return overlay;
+   }
 
    /* The frame's own fence for the system frame governor, taken before the common code
     * consumes the semaphores. It signals with the same GPU work as the one it replaces. */

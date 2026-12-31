@@ -12,6 +12,10 @@
 #ifdef PANVK_G2_LSFG
 #include "panvk_g2_lsfg.h"
 #endif
+#ifdef PANVK_G2_FRAYXEL
+#include "panvk_g2_frayxel.h"
+#include "panvk_device.h"
+#endif
 #include "panvk_physical_device.h"
 
 #include <dlfcn.h>
@@ -24,6 +28,7 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#include <unwind.h>
 
 #include "util/log.h"
 #include "util/macros.h"
@@ -33,6 +38,7 @@
 
 #include "vk_device.h"
 #include "vk_format.h"
+#include "vk_image.h"
 #include "vk_physical_device.h"
 #include "vk_queue.h"
 #include "vk_util.h"
@@ -65,6 +71,7 @@ enum {
    FG_INTERPOLATE = 3,
    FG_VECTORS = 4,
    FG_LSFG = 5,
+   FG_FRAYXEL = 6,
 };
 
 static int
@@ -146,7 +153,7 @@ struct fg_slot {
    VkCommandBuffer cmd;
    VkFence fence;
    VkSemaphore acquired, drawn_generated, drawn_real;
-   bool pending;
+   bool pending, frayxel;
 };
 
 /* The overlay drawn on a frame presented without a generated one. */
@@ -166,6 +173,10 @@ struct fg_swapchain {
    VkImage images[FG_MAX_IMAGES];
    VkImageView views[FG_MAX_IMAGES]; /* with interp only */
    struct g2_interp *interp;
+   const char *fx_fallback;
+#ifdef PANVK_G2_FRAYXEL
+   struct g2_frayxel fx;
+#endif
 #ifdef PANVK_G2_LSFG
    struct g2_lsfg *lsfg;
 #endif
@@ -275,6 +286,88 @@ real_GetRefreshCycleDuration(VkDevice device, VkSwapchainKHR swapchain,
    cycle->refreshDuration = 1000000000ull / fg_refresh();
    return VK_SUCCESS;
 }
+#endif
+
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+/* One copy of the loader can serve this driver and the system's: an application that makes its instance with a copy of its
+ * own and its device with the system's has us hook the system's, which the application's user interface draws through as well.
+ * Devices that are not ours, and swapchains on them, go on untouched. */
+static struct {
+   pthread_mutex_t lock;
+   VkDevice ours[16];
+   VkSwapchainKHR foreign[16];
+   /* There was no room to note one: a swapchain nobody knows may be somebody else's. */
+   bool foreign_lost;
+} fg_known = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+static bool
+fg_device_is_ours(VkDevice device)
+{
+   bool ours = false;
+   pthread_mutex_lock(&fg_known.lock);
+   for (unsigned i = 0; i < ARRAY_SIZE(fg_known.ours); i++)
+      ours |= fg_known.ours[i] == device;
+   pthread_mutex_unlock(&fg_known.lock);
+   return ours;
+}
+
+static void
+fg_note_foreign(VkSwapchainKHR swapchain)
+{
+   bool noted = false;
+   pthread_mutex_lock(&fg_known.lock);
+   for (unsigned i = 0; i < ARRAY_SIZE(fg_known.foreign) && !noted; i++) {
+      if (!fg_known.foreign[i]) {
+         fg_known.foreign[i] = swapchain;
+         noted = true;
+      }
+   }
+   fg_known.foreign_lost |= !noted;
+   pthread_mutex_unlock(&fg_known.lock);
+}
+
+static void
+fg_forget_foreign(VkSwapchainKHR swapchain)
+{
+   pthread_mutex_lock(&fg_known.lock);
+   for (unsigned i = 0; i < ARRAY_SIZE(fg_known.foreign); i++)
+      if (swapchain && fg_known.foreign[i] == swapchain)
+         fg_known.foreign[i] = VK_NULL_HANDLE;
+   pthread_mutex_unlock(&fg_known.lock);
+}
+
+/* Whether a present that is not of a swapchain in fg.swapchains may be somebody else's. */
+static bool
+fg_maybe_foreign(const VkPresentInfoKHR *info)
+{
+   pthread_mutex_lock(&fg_known.lock);
+   bool foreign = fg_known.foreign_lost;
+   for (uint32_t i = 0; i < info->swapchainCount; i++)
+      for (unsigned k = 0; k < ARRAY_SIZE(fg_known.foreign); k++)
+         foreign |= info->pSwapchains[i] && fg_known.foreign[k] == info->pSwapchains[i];
+   pthread_mutex_unlock(&fg_known.lock);
+   return foreign;
+}
+#endif
+
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+/* What the loader's functions are taken for. The overlay does not need them (panvk_g2_overlay_release), but for generated
+ * frames, and for its line with the refresh rate. */
+static bool
+fg_wants_loader(void)
+{
+   return fg_mode() > FG_OFF || fg_hud_level() >= 2 || panvk_g2_fps_limit() || fg_pace_mode() != FG_PACE_OFF;
+}
+
+/* The last swapchain that was left as the application asked for it, to ask the refresh rate of. */
+static struct {
+   pthread_mutex_t lock;
+   VkDevice device;
+   VkSwapchainKHR handle;
+} fg_plain = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+/* The frame being presented on this thread has the overlay already. */
+static __thread bool fg_has_overlay;
 #endif
 
 static struct fg_swapchain *
@@ -699,6 +792,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL
 fg_CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info,
                    const VkAllocationCallbacks *alloc, VkSwapchainKHR *swapchain)
 {
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   if (!fg_device_is_ours(device)) {
+      const VkResult theirs = real_CreateSwapchain(device, info, alloc, swapchain);
+      if (theirs == VK_SUCCESS)
+         fg_note_foreign(*swapchain);
+      return theirs;
+   }
+#endif
    const int mode = fg_mode();
    const bool usable = mode >= FG_REPEAT && info->imageArrayLayers == 1 &&
                        !(info->flags & ~FG_SWAPCHAIN_FLAGS) &&
@@ -706,8 +807,11 @@ fg_CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info,
                         info->presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR ||
                         info->presentMode == VK_PRESENT_MODE_MAILBOX_KHR ||
                         info->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR);
-   const bool overlay = fg_hud_level() && info->imageArrayLayers == 1 &&
-                        panvk_g2_hud_format_ok(info->imageFormat);
+   bool overlay = fg_hud_level() && info->imageArrayLayers == 1 && panvk_g2_hud_format_ok(info->imageFormat);
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   /* Without generated frames panvk_g2_overlay_release draws it. */
+   overlay &= usable;
+#endif
    VkResult result;
 
    struct fg_swapchain *old = fg_find(info->oldSwapchain);
@@ -723,6 +827,12 @@ fg_CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info,
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
       if (result == VK_SUCCESS && fg_pace_mode() != FG_PACE_OFF)
          fg_add_paced(device, info->surface, *swapchain, info->presentMode);
+      if (result == VK_SUCCESS) {
+         pthread_mutex_lock(&fg_plain.lock);
+         fg_plain.device = device;
+         fg_plain.handle = *swapchain;
+         pthread_mutex_unlock(&fg_plain.lock);
+      }
 #endif
       return result;
    }
@@ -748,7 +858,29 @@ fg_CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info,
    /* The overlay is copied in. */
    if (overlay)
       ours.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   const char *fallback = NULL;
+#ifdef PANVK_G2_FRAYXEL
+   const VkImageUsageFlags interp_usage = ours.imageUsage;
+   if (usable && mode == FG_FRAYXEL) {
+      if ((info->imageFormat != VK_FORMAT_R8G8B8A8_UNORM && info->imageFormat != VK_FORMAT_B8G8R8A8_UNORM) ||
+          info->imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+         fallback = "FORMAT";
+      else
+         ours.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   }
+#else
+   if (mode == FG_FRAYXEL)
+      fallback = "BUILD";
+#endif
    result = real_CreateSwapchain(device, &ours, alloc, swapchain);
+#ifdef PANVK_G2_FRAYXEL
+   if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST && ours.imageUsage != interp_usage) {
+      fallback = "USAGE";
+      ours.oldSwapchain = VK_NULL_HANDLE;
+      ours.imageUsage = interp_usage;
+      result = real_CreateSwapchain(device, &ours, alloc, swapchain);
+   }
+#endif
    if (result != VK_SUCCESS) {
       mesa_logw("panvk framegen: the swapchain with spare images or the overlay failed (%d)", result);
       /* The old one is retired by the first try, and a retired one is refused. */
@@ -765,6 +897,7 @@ fg_CreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info,
       .format = info->imageFormat,
       .image_count = FG_MAX_IMAGES,
       .generate = usable,
+      .fx_fallback = fallback,
       .spare = UINT32_MAX,
       .previous = UINT32_MAX,
    };
@@ -807,7 +940,7 @@ fg_free_objects(struct fg_swapchain *sc)
    for (unsigned i = 0; i < FG_SLOTS; i++) {
       struct fg_slot *slot = &sc->slots[i];
       if (slot->pending)
-         t->WaitForFences(sc->device, 1, &slot->fence, VK_TRUE, 1000000000ull);
+         t->WaitForFences(sc->device, 1, &slot->fence, VK_TRUE, UINT64_MAX);
       t->DestroyFence(sc->device, slot->fence, NULL);
       t->DestroySemaphore(sc->device, slot->acquired, NULL);
       t->DestroySemaphore(sc->device, slot->drawn_generated, NULL);
@@ -816,7 +949,7 @@ fg_free_objects(struct fg_swapchain *sc)
    for (unsigned i = 0; i < FG_SLOTS; i++) {
       struct fg_hud_slot *slot = &sc->hud_slots[i];
       if (slot->pending)
-         t->WaitForFences(sc->device, 1, &slot->fence, VK_TRUE, 1000000000ull);
+         t->WaitForFences(sc->device, 1, &slot->fence, VK_TRUE, UINT64_MAX);
       t->DestroyFence(sc->device, slot->fence, NULL);
       t->DestroySemaphore(sc->device, slot->drawn, NULL);
    }
@@ -824,6 +957,10 @@ fg_free_objects(struct fg_swapchain *sc)
    panvk_g2_hud_destroy(sc->hud);
    sc->hud = NULL;
    t->DestroyCommandPool(sc->device, sc->pool, NULL);
+#ifdef PANVK_G2_FRAYXEL
+   if (sc->fx.queue)
+      panvk_g2_fx_destroy(&sc->fx, sc->device);
+#endif
    panvk_g2_interp_destroy(sc->interp);
    sc->interp = NULL;
 #ifdef PANVK_G2_LSFG
@@ -846,6 +983,13 @@ fg_DestroySwapchain(VkDevice device, VkSwapchainKHR swapchain, const VkAllocatio
       memset(sc, 0, sizeof(*sc));
       pthread_mutex_unlock(&fg.lock);
    }
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   fg_forget_foreign(swapchain);
+   pthread_mutex_lock(&fg_plain.lock);
+   if (fg_plain.handle == swapchain)
+      fg_plain.handle = VK_NULL_HANDLE;
+   pthread_mutex_unlock(&fg_plain.lock);
+#endif
    real_DestroySwapchain(device, swapchain, alloc);
 }
 
@@ -972,7 +1116,7 @@ fg_make_objects(struct fg_swapchain *sc, VkQueue queue, uint32_t queue_family)
    };
    if (t->CreateCommandPool(sc->device, &pool_info, NULL, &sc->pool) != VK_SUCCESS)
       return false;
-   for (unsigned i = 0; i < FG_SLOTS; i++) {
+   for (unsigned i = 0; sc->generate && i < FG_SLOTS; i++) {
       struct fg_slot *slot = &sc->slots[i];
       const VkCommandBufferAllocateInfo cmd_info = {
          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -1004,6 +1148,16 @@ fg_make_objects(struct fg_swapchain *sc, VkQueue queue, uint32_t queue_family)
    if (fg_mode() == FG_LSFG)
       mesa_logw("panvk framegen: a driver without LSFG (-Dpanvk-g2-lsfg), interpolating instead");
 #endif
+   if (fg_mode() == FG_FRAYXEL) {
+#ifdef PANVK_G2_FRAYXEL
+      if (queue_family != PANVK_QUEUE_FAMILY_GPU)
+         sc->fx_fallback = "QUEUE";
+      if (!sc->fx_fallback)
+         sc->fx.queue = queue;
+#endif
+      if (sc->fx_fallback)
+         mesa_logw("panvk framegen: mode 6 -> INTERP (%s)", sc->fx_fallback);
+   }
    return fg_make_interp(sc);
 }
 
@@ -1068,11 +1222,27 @@ fg_record(struct fg_swapchain *sc, unsigned slot_index, uint32_t current, uint32
    };
    const VkImage frames[2] = {sc->images[sc->previous], sc->images[current]};
 
-   VkResult result = t->ResetCommandBuffer(cmd, 0);
+   VkResult result;
+#ifdef PANVK_G2_FRAYXEL
+retry:
+#endif
+   result = t->ResetCommandBuffer(cmd, 0);
    if (result == VK_SUCCESS)
       result = t->BeginCommandBuffer(cmd, &begin);
    if (result != VK_SUCCESS)
       return result;
+#ifdef PANVK_G2_FRAYXEL
+   sc->slots[slot_index].frayxel = sc->fx.queue && !sc->fx_fallback;
+   if (sc->slots[slot_index].frayxel) {
+      sc->fx_fallback = panvk_g2_fx_record(&sc->fx, sc->device, cmd, slot_index,
+                                           sc->slots[slot_index].fence, sc->extent, sc->format,
+                                           frames[0], frames[1], sc->images[spare]);
+      if (sc->fx_fallback) {
+         mesa_logw("panvk framegen: mode 6 -> INTERP (%s)", sc->fx_fallback);
+         goto retry;
+      }
+   } else
+#endif
 #ifdef PANVK_G2_LSFG
    if (sc->lsfg) {
       /* sc->frames counts every frame the application presents, so the previous one is right before. */
@@ -1089,7 +1259,15 @@ fg_record(struct fg_swapchain *sc, unsigned slot_index, uint32_t current, uint32
       panvk_g2_hud_record(sc->hud, cmd, sc->images[spare]);
       panvk_g2_hud_record(sc->hud, cmd, sc->images[current]);
    }
-   return t->EndCommandBuffer(cmd);
+   result = t->EndCommandBuffer(cmd);
+#ifdef PANVK_G2_FRAYXEL
+   if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST && sc->slots[slot_index].frayxel) {
+      sc->fx_fallback = "END";
+      mesa_logw("panvk framegen: mode 6 -> INTERP (end %d)", result);
+      goto retry;
+   }
+#endif
+   return result;
 }
 
 static void
@@ -1154,6 +1332,10 @@ fg_report(struct fg_swapchain *sc)
       n += snprintf(status + n, sizeof(status) - n, "refresh %.0f Hz\n", 1e9 / sc->refresh_ns);
    if (sc->hud)
       n += snprintf(status + n, sizeof(status) - n, "overlay on\n");
+   if (fg_mode() == FG_FRAYXEL)
+      snprintf(status + n, sizeof(status) - n, "requested 6\nbackend %s\nstate %s\nfallback %s\n",
+               fg_mode_name(sc), sc->generated != sc->last_generated ? "active" : "paused",
+               sc->fx_fallback ? sc->fx_fallback : "none");
    panvk_app_status(status);
    mesa_logi("panvk framegen: %.1f frames/s, %.1f generated/s, %.1f skipped/s, per frame acquire "
              "%.2f ms submit %.2f ms all %.2f ms%s", frames / secs,
@@ -1190,9 +1372,23 @@ fg_acquire(struct fg_swapchain *sc, uint64_t timeout_ns)
    if (slot->pending) {
       if (t->WaitForFences(sc->device, 1, &slot->fence, VK_TRUE, timeout_ns) != VK_SUCCESS)
          return false;
-      t->ResetFences(sc->device, 1, &slot->fence);
       slot->pending = false;
-      bool measured = sc->interp && panvk_g2_interp_stats(sc->interp, slot_index, &stats);
+      bool measured;
+#ifdef PANVK_G2_FRAYXEL
+      if (slot->frayxel) {
+         panvk_g2_fx_stats(&sc->fx, sc->device, slot_index, &stats);
+         measured = stats.gpu_ms > 0;
+         if (measured && !sc->fx_fallback) {
+            const uint64_t budget = MAX2(12000000ull, MIN2(sc->interval_ns / 3, 20000000ull));
+            sc->fx.over_budget = stats.gpu_ms * 1e6 > budget ? sc->fx.over_budget + 1 : 0;
+            if (sc->fx.over_budget >= 24) {
+               sc->fx_fallback = "TIME";
+               mesa_logw("panvk framegen: mode 6 -> INTERP (TIME)");
+            }
+         }
+      } else
+#endif
+         measured = sc->interp && panvk_g2_interp_stats(sc->interp, slot_index, &stats);
 #ifdef PANVK_G2_LSFG
       measured = measured || (sc->lsfg && panvk_g2_lsfg_stats(sc->lsfg, slot_index, &stats));
 #endif
@@ -1207,6 +1403,15 @@ fg_acquire(struct fg_swapchain *sc, uint64_t timeout_ns)
             sc->made.part_ms[i] += stats.part_ms[i];
       }
    }
+#ifdef PANVK_G2_FRAYXEL
+   if (sc->fx.queue && sc->fx_fallback) {
+      bool busy = false;
+      for (unsigned i = 0; i < FXVK_SLOT_COUNT; i++)
+         busy |= sc->slots[i].pending && sc->slots[i].frayxel;
+      if (!busy)
+         panvk_g2_fx_destroy(&sc->fx, sc->device);
+   }
+#endif
    const int64_t t0 = os_time_get_nano();
    const VkResult result = real_AcquireNextImage(sc->device, sc->handle, timeout_ns, slot->acquired,
                                                  VK_NULL_HANDLE, &sc->spare);
@@ -1233,10 +1438,16 @@ fg_generate(struct fg_swapchain *sc, VkQueue queue, const VkPresentInfoKHR *info
       if (!sc->ready) {
          mesa_logw("panvk framegen: no objects, not generating");
          sc->failed = true;
+         if (fg_mode() == FG_FRAYXEL)
+            sc->fx_fallback = "OBJECTS";
          return false;
       }
    }
 
+#ifdef PANVK_G2_FRAYXEL
+   if (!sc->fx_fallback && sc->fx.queue && sc->fx.queue != queue)
+      return false;
+#endif
    if (!fg_acquire(sc, 8000000ull))
       return false;
 
@@ -1249,6 +1460,10 @@ fg_generate(struct fg_swapchain *sc, VkQueue queue, const VkPresentInfoKHR *info
       /* The spare image is lost to the swapchain; so is the chance to go on. */
       mesa_logw("panvk framegen: recording failed (%d), not generating any more", r);
       sc->failed = true;
+      if (r == VK_ERROR_DEVICE_LOST) {
+         *result = r;
+         return true;
+      }
       return false;
    }
 
@@ -1284,7 +1499,9 @@ fg_generate(struct fg_swapchain *sc, VkQueue queue, const VkPresentInfoKHR *info
       .signalSemaphoreInfoCount = 2,
       .pSignalSemaphoreInfos = signals,
    };
-   r = t->QueueSubmit2(queue, 1, &submit, slot->fence);
+   r = t->ResetFences(sc->device, 1, &slot->fence);
+   if (r == VK_SUCCESS)
+      r = t->QueueSubmit2(queue, 1, &submit, slot->fence);
    if (r != VK_SUCCESS) {
       mesa_logw("panvk framegen: the submission failed (%d), not generating any more", r);
       sc->failed = true;
@@ -1293,7 +1510,12 @@ fg_generate(struct fg_swapchain *sc, VkQueue queue, const VkPresentInfoKHR *info
    }
    sc->submit_ns += os_time_get_nano() - t0;
    slot->pending = true;
-   sc->next_slot = (slot_index + 1) % FG_SLOTS;
+   unsigned slots = FG_SLOTS;
+#ifdef PANVK_G2_FRAYXEL
+   if (slot->frayxel)
+      slots = FXVK_SLOT_COUNT;
+#endif
+   sc->next_slot = (slot_index + 1) % slots;
    sc->spare = UINT32_MAX;
 
    const VkPresentInfoKHR generated = {
@@ -1305,12 +1527,16 @@ fg_generate(struct fg_swapchain *sc, VkQueue queue, const VkPresentInfoKHR *info
       .pImageIndices = &spare,
    };
    /* The soonest the generated frame can be on screen: drawn, then two refreshes to compose it. */
-   const int64_t soonest = t0 + sc->draw_ns + 2 * sc->refresh_ns;
+   const uint64_t ready_ns = slot->frayxel ? MAX2(sc->draw_ns, sc->interval_ns) : sc->draw_ns;
+   const int64_t soonest = t0 + ready_ns + 2 * sc->refresh_ns;
    if (sc->paced)
       fg_show_from(sc, soonest);
    const int64_t t1 = os_time_get_nano();
 #ifndef VK_USE_PLATFORM_ANDROID_KHR
    fg_gamescope_generated(sc, t0);
+#endif
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   fg_has_overlay = sc->hud != NULL;
 #endif
    const VkResult first = real_QueuePresent(queue, &generated);
    VkPresentInfoKHR real = *info;
@@ -1322,6 +1548,9 @@ fg_generate(struct fg_swapchain *sc, VkQueue queue, const VkPresentInfoKHR *info
    fg_gamescope_own(sc, t0);
 #endif
    *result = real_QueuePresent(queue, &real);
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   fg_has_overlay = false;
+#endif
    const int64_t t2 = os_time_get_nano();
    fg_watch_held(sc, t2, t2 - t1);
    sc->generated++;
@@ -1336,20 +1565,23 @@ fg_generate(struct fg_swapchain *sc, VkQueue queue, const VkPresentInfoKHR *info
    return true;
 }
 
-/* Presents the application's frame with the overlay drawn on it. False: nothing was presented and the
- * application's semaphores are untouched. */
+/* Draws the overlay on the application's frame. False: nothing was drawn and the application's semaphores are untouched.
+ * Else *drawn is what to wait for instead of them, unless *result is an error. */
 static bool
-fg_present_hud(struct fg_swapchain *sc, VkQueue queue, const VkPresentInfoKHR *info, VkResult *result)
+fg_draw_hud(struct fg_swapchain *sc, VkQueue queue, VkImage image, uint32_t app_wait_count,
+            const VkSemaphore *app_waits, VkSemaphore *drawn, VkResult *result)
 {
    VK_FROM_HANDLE(vk_queue, vk_queue, queue);
    const struct vk_device_dispatch_table *t = fg_table(sc->device);
 
-   if (sc->retired || sc->hud_failed || !fg_hud_level() || info->waitSemaphoreCount > 8)
+   if (sc->retired || (sc->failed && !sc->ready) || sc->hud_failed || !fg_hud_level() || app_wait_count > 8)
       return false;
    if (!sc->ready) {
       sc->ready = fg_make_objects(sc, queue, vk_queue->queue_family_index);
       if (!sc->ready) {
          mesa_logw("panvk hud: no objects, no overlay");
+         if (fg_mode() == FG_FRAYXEL)
+            sc->fx_fallback = "OBJECTS";
          sc->hud_failed = sc->failed = true;
          return false;
       }
@@ -1372,7 +1604,7 @@ fg_present_hud(struct fg_swapchain *sc, VkQueue queue, const VkPresentInfoKHR *i
    if (r == VK_SUCCESS)
       r = t->BeginCommandBuffer(slot->cmd, &begin);
    if (r == VK_SUCCESS) {
-      panvk_g2_hud_record(sc->hud, slot->cmd, sc->images[info->pImageIndices[0]]);
+      panvk_g2_hud_record(sc->hud, slot->cmd, image);
       r = t->EndCommandBuffer(slot->cmd);
    }
    if (r != VK_SUCCESS) {
@@ -1382,10 +1614,10 @@ fg_present_hud(struct fg_swapchain *sc, VkQueue queue, const VkPresentInfoKHR *i
    }
 
    VkSemaphoreSubmitInfo waits[8];
-   for (uint32_t i = 0; i < info->waitSemaphoreCount; i++)
+   for (uint32_t i = 0; i < app_wait_count; i++)
       waits[i] = (VkSemaphoreSubmitInfo){
          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-         .semaphore = info->pWaitSemaphores[i],
+         .semaphore = app_waits[i],
          .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
       };
    const VkSemaphoreSubmitInfo signal = {
@@ -1399,7 +1631,7 @@ fg_present_hud(struct fg_swapchain *sc, VkQueue queue, const VkPresentInfoKHR *i
    };
    const VkSubmitInfo2 submit = {
       .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-      .waitSemaphoreInfoCount = info->waitSemaphoreCount,
+      .waitSemaphoreInfoCount = app_wait_count,
       .pWaitSemaphoreInfos = waits,
       .commandBufferInfoCount = 1,
       .pCommandBufferInfos = &cmd,
@@ -1415,22 +1647,71 @@ fg_present_hud(struct fg_swapchain *sc, VkQueue queue, const VkPresentInfoKHR *i
    }
    slot->pending = true;
    sc->next_hud_slot = (sc->next_hud_slot + 1) % FG_SLOTS;
+   *drawn = slot->drawn;
+   *result = VK_SUCCESS;
+   return true;
+}
 
+/* Presents the application's frame with the overlay drawn on it. False: nothing was presented and the
+ * application's semaphores are untouched. */
+static bool
+fg_present_hud(struct fg_swapchain *sc, VkQueue queue, const VkPresentInfoKHR *info, VkResult *result)
+{
+   VkSemaphore drawn;
+   if (!fg_draw_hud(sc, queue, sc->images[info->pImageIndices[0]], info->waitSemaphoreCount, info->pWaitSemaphores,
+                    &drawn, result))
+      return false;
+   if (*result != VK_SUCCESS)
+      return true;
    VkPresentInfoKHR ours = *info;
    ours.waitSemaphoreCount = 1;
-   ours.pWaitSemaphores = &slot->drawn;
+   ours.pWaitSemaphores = &drawn;
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   fg_has_overlay = true;
+#endif
    *result = real_QueuePresent(queue, &ours);
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   fg_has_overlay = false;
+#endif
    return true;
 }
 
 static const char *
 fg_mode_name(const struct fg_swapchain *sc)
 {
+   if (fg_mode() == FG_FRAYXEL) {
+      if (sc->failed)
+         return "OFF";
+      if (sc->fx_fallback)
+         return "INTERP";
+#ifdef PANVK_G2_FRAYXEL
+      if (sc->fx.context)
+         return "FRAYXEL";
+#endif
+      return "WAIT";
+   }
 #ifdef PANVK_G2_LSFG
    if (sc->lsfg)
       return "LSFG";
 #endif
    return sc->interp ? "INTERP" : "REPEAT";
+}
+
+static uint64_t
+fg_hud_refresh_ns(const struct fg_swapchain *sc)
+{
+   VkRefreshCycleDurationGOOGLE cycle = {0};
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   if (!sc->handle) {
+      pthread_mutex_lock(&fg_plain.lock);
+      if (!fg_plain.handle || fg_plain.device != sc->device ||
+          real_GetRefreshCycleDuration(sc->device, fg_plain.handle, &cycle) != VK_SUCCESS)
+         cycle.refreshDuration = 0;
+      pthread_mutex_unlock(&fg_plain.lock);
+      return cycle.refreshDuration;
+   }
+#endif
+   return real_GetRefreshCycleDuration(sc->device, sc->handle, &cycle) == VK_SUCCESS ? cycle.refreshDuration : 0;
 }
 
 /* The overlay's text, from the frames since the last time, every half second. */
@@ -1462,15 +1743,18 @@ fg_hud_update(struct fg_swapchain *sc, int64_t now)
    int n = generated ? snprintf(text, sizeof(text), "FPS %.1f > %.1f\n", fps, (frames + generated) / secs)
                      : snprintf(text, sizeof(text), "FPS %.1f%s\n", fps, sc->generate ? " FG OFF" : "");
    if (fg_hud_level() >= 2) {
-      n += snprintf(text + n, sizeof(text) - n, "FRAME %.1f MS MAX %.1f\n", frames ? time / 1e6 / frames : 0.0,
-                    sc->hud_max_ns / 1e6);
+      if (sc->fx_fallback)
+         n += snprintf(text + n, sizeof(text) - n, "FX %s MAX %.1f\n", sc->fx_fallback, sc->hud_max_ns / 1e6);
+      else
+         n += snprintf(text + n, sizeof(text) - n, "FRAME %.1f MS MAX %.1f\n", frames ? time / 1e6 / frames : 0.0,
+                       sc->hud_max_ns / 1e6);
       if (generated)
          n += snprintf(text + n, sizeof(text) - n, "%s %.2f MS\n", fg_mode_name(sc), sc->draw_ns / 1e6);
       else if (sc->generate)
          n += snprintf(text + n, sizeof(text) - n, "%s PAUSED\n", fg_mode_name(sc));
-      VkRefreshCycleDurationGOOGLE cycle = {0};
-      if (real_GetRefreshCycleDuration(sc->device, sc->handle, &cycle) == VK_SUCCESS && cycle.refreshDuration)
-         n += snprintf(text + n, sizeof(text) - n, "%.0f HZ", 1e9 / cycle.refreshDuration);
+      const uint64_t refresh_ns = fg_hud_refresh_ns(sc);
+      if (refresh_ns)
+         n += snprintf(text + n, sizeof(text) - n, "%.0f HZ", 1e9 / refresh_ns);
       if (panvk_g2_fps_limit())
          n += snprintf(text + n, sizeof(text) - n, " LIMIT %d", panvk_g2_fps_limit());
    }
@@ -1482,6 +1766,75 @@ fg_hud_update(struct fg_swapchain *sc, int64_t now)
 }
 
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
+/* What the overlay is drawn with where no frames are generated, one for each queue and size of image presented. */
+static struct {
+   pthread_mutex_t lock;
+   struct {
+      struct fg_swapchain sc; /* without a handle */
+      VkQueue queue;
+      int64_t used_ns;
+   } on[4];
+} fg_released = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+bool
+panvk_g2_overlay_on(void)
+{
+   return fg_hud_level() > 0;
+}
+
+VkResult
+panvk_g2_overlay_release(VkQueue queue, VkImage image_handle, uint32_t *wait_count, const VkSemaphore **waits,
+                         VkSemaphore *drawn)
+{
+   VK_FROM_HANDLE(vk_queue, vk_queue, queue);
+   VK_FROM_HANDLE(vk_image, image, image_handle);
+
+   if (!fg_hud_level() || fg_has_overlay || !image || image->array_layers != 1 ||
+       (image->create_flags & VK_IMAGE_CREATE_PROTECTED_BIT) || !(image->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+       !panvk_g2_hud_format_ok(image->format))
+      return VK_SUCCESS;
+
+   const VkDevice device = vk_device_to_handle(vk_queue->base.device);
+   const int64_t now = os_time_get_nano();
+   VkResult result = VK_SUCCESS;
+
+   pthread_mutex_lock(&fg_released.lock);
+   unsigned at = 0;
+   bool known = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(fg_released.on) && !known; i++) {
+      const struct fg_swapchain *sc = &fg_released.on[i].sc;
+      known = sc->device == device && fg_released.on[i].queue == queue && sc->format == image->format &&
+              sc->extent.width == image->extent.width && sc->extent.height == image->extent.height;
+      if (known || fg_released.on[i].used_ns < fg_released.on[at].used_ns)
+         at = i;
+   }
+   struct fg_swapchain *sc = &fg_released.on[at].sc;
+   if (!known) {
+      if (sc->device)
+         fg_free_objects(sc);
+      *sc = (struct fg_swapchain){
+         .device = device,
+         .extent = {image->extent.width, image->extent.height},
+         .format = image->format,
+         .spare = UINT32_MAX,
+         .previous = UINT32_MAX,
+      };
+      fg_released.on[at].queue = queue;
+      mesa_logi("panvk hud: on %ux%u images of format %d", sc->extent.width, sc->extent.height, sc->format);
+   }
+   fg_released.on[at].used_ns = now;
+
+   fg_hud_update(sc, now);
+   if (fg_draw_hud(sc, queue, image_handle, *wait_count, *waits, drawn, &result) && result == VK_SUCCESS) {
+      *waits = drawn;
+      *wait_count = 1;
+   }
+   sc->frames++;
+   fg_report(sc);
+   pthread_mutex_unlock(&fg_released.lock);
+   return result;
+}
+
 /* The application's own calls: how long the screen keeps it waiting. */
 static VKAPI_ATTR VkResult VKAPI_CALL
 fg_AcquireNextImage(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
@@ -1506,6 +1859,10 @@ fg_QueuePresent(VkQueue queue, const VkPresentInfoKHR *info)
          other->previous = UINT32_MAX;
    }
    if (!sc) {
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+      if (fg_maybe_foreign(info))
+         return real_QueuePresent(queue, info);
+#endif
       static uint64_t presents;
       static int64_t last;
       const uint64_t n = __atomic_add_fetch(&presents, 1, __ATOMIC_RELAXED);
@@ -1632,6 +1989,7 @@ struct loader_image {
    uintptr_t address, base;
    const ElfW(Phdr) *phdr;
    unsigned phnum;
+   const char *name;
 };
 
 static int
@@ -1644,6 +2002,7 @@ fg_find_loader(struct dl_phdr_info *info, size_t size, void *data)
          image->base = info->dlpi_addr;
          image->phdr = info->dlpi_phdr;
          image->phnum = info->dlpi_phnum;
+         image->name = info->dlpi_name;
          return 1;
       }
    }
@@ -1663,19 +2022,22 @@ fg_segment_left(const struct loader_image *image, uintptr_t address, unsigned fl
    return 0;
 }
 
-void
-panvk_g2_framegen_hook_loader(const void *caller)
+/* for_device: caller is a function a device is being made in, and only what belongs to devices is taken. */
+static void
+fg_hook_loader(const void *caller, bool for_device)
 {
    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-   static bool done;
+   static uintptr_t hooked[4];
+   static unsigned hooked_count;
    struct hook {
       const char *name;
       void *ours;
       void **real;
+      bool of_instance;
       struct loader_entry *entry;
    } hooks[] = {
-      {"vkCreateAndroidSurfaceKHR", fg_CreateAndroidSurface, (void **)&real_CreateAndroidSurface},
-      {"vkDestroySurfaceKHR", fg_DestroySurface, (void **)&real_DestroySurface},
+      {"vkCreateAndroidSurfaceKHR", fg_CreateAndroidSurface, (void **)&real_CreateAndroidSurface, true},
+      {"vkDestroySurfaceKHR", fg_DestroySurface, (void **)&real_DestroySurface, true},
       {"vkCreateSwapchainKHR", fg_CreateSwapchain, (void **)&real_CreateSwapchain},
       {"vkDestroySwapchainKHR", fg_DestroySwapchain, (void **)&real_DestroySwapchain},
       {"vkGetSwapchainImagesKHR", NULL, (void **)&real_GetSwapchainImages},
@@ -1685,17 +2047,22 @@ panvk_g2_framegen_hook_loader(const void *caller)
       {"vkGetPastPresentationTimingGOOGLE", NULL, (void **)&real_GetPastPresentationTiming},
    };
 
-   if (fg_mode() <= FG_OFF && !fg_hud_level() && !panvk_g2_fps_limit() && fg_pace_mode() == FG_PACE_OFF)
+   if (!fg_wants_loader())
       return;
    pthread_mutex_lock(&lock);
-   if (done)
-      goto out;
 
    struct loader_image image = {.address = (uintptr_t)caller};
    if (!dl_iterate_phdr(fg_find_loader, &image)) {
       mesa_logw("panvk framegen: nothing known at the caller's address, not hooked");
       goto out;
    }
+   if (for_device && !(image.name && strstr(image.name, "libvulkan.so")))
+      goto out;
+   for (unsigned i = 0; i < hooked_count; i++)
+      if (hooked[i] == image.base)
+         goto out;
+   if (hooked_count == ARRAY_SIZE(hooked))
+      goto out;
 
    const ElfW(Phdr) *relro = NULL;
    for (unsigned i = 0; i < image.phnum; i++)
@@ -1732,20 +2099,88 @@ panvk_g2_framegen_hook_loader(const void *caller)
       mesa_logw("panvk framegen: the loader's table cannot be written, not hooked");
       goto out;
    }
+   /* Two copies of the loader are the same code, and what these functions work on hangs off the handles: with devices from
+    * both, the later copy's functions serve all of them. */
    for (unsigned i = 0; i < ARRAY_SIZE(hooks); i++) {
+      if (for_device && hooks[i].of_instance && *hooks[i].real)
+         continue;
       *hooks[i].real = hooks[i].entry->proc;
       if (hooks[i].ours)
          hooks[i].entry->proc = hooks[i].ours;
    }
    mprotect((void *)first, size, PROT_READ);
-   done = true;
-   mesa_logi("panvk framegen: hooked the loader at %p, mode %d", (void *)image.base,
-             fg_mode());
+   hooked[hooked_count++] = image.base;
+   mesa_logi("panvk framegen: hooked the loader at %p%s, mode %d", (void *)image.base,
+             for_device ? " that made the device" : "", fg_mode());
    goto out;
 
 missing:
    mesa_logw("panvk framegen: the loader's table was not found, not hooked");
 out:
    pthread_mutex_unlock(&lock);
+}
+
+void
+panvk_g2_framegen_hook_loader(const void *caller)
+{
+   fg_hook_loader(caller, false);
+}
+
+struct fg_callers {
+   uintptr_t at[24];
+   unsigned count;
+};
+
+static _Unwind_Reason_Code
+fg_note_caller(struct _Unwind_Context *context, void *data)
+{
+   struct fg_callers *callers = data;
+   const uintptr_t ip = _Unwind_GetIP(context);
+   if (!ip || callers->count == ARRAY_SIZE(callers->at))
+      return _URC_END_OF_STACK;
+   callers->at[callers->count++] = ip;
+   return _URC_NO_REASON;
+}
+
+/* The copy of the loader that the application called fills the device's table of entry points, after this driver's
+ * vkCreateDevice returned, but it can be another copy that calls the driver: the call goes through the one the instance is
+ * from. All of them are on the stack now, the application's last. */
+void
+panvk_g2_framegen_device_created(VkDevice device)
+{
+   if (!fg_wants_loader())
+      return;
+   pthread_mutex_lock(&fg_known.lock);
+   for (unsigned i = 0; i < ARRAY_SIZE(fg_known.ours); i++) {
+      if (!fg_known.ours[i]) {
+         fg_known.ours[i] = device;
+         break;
+      }
+   }
+   pthread_mutex_unlock(&fg_known.lock);
+
+   struct fg_callers callers = {0};
+   _Unwind_Backtrace(fg_note_caller, &callers);
+   for (unsigned i = 0; i < callers.count; i++)
+      fg_hook_loader((const void *)callers.at[i], true);
+}
+
+void
+panvk_g2_framegen_device_destroyed(VkDevice device)
+{
+   pthread_mutex_lock(&fg_released.lock);
+   for (unsigned i = 0; i < ARRAY_SIZE(fg_released.on); i++) {
+      if (device && fg_released.on[i].sc.device == device) {
+         fg_free_objects(&fg_released.on[i].sc);
+         memset(&fg_released.on[i], 0, sizeof(fg_released.on[i]));
+      }
+   }
+   pthread_mutex_unlock(&fg_released.lock);
+
+   pthread_mutex_lock(&fg_known.lock);
+   for (unsigned i = 0; i < ARRAY_SIZE(fg_known.ours); i++)
+      if (device && fg_known.ours[i] == device)
+         fg_known.ours[i] = VK_NULL_HANDLE;
+   pthread_mutex_unlock(&fg_known.lock);
 }
 #endif

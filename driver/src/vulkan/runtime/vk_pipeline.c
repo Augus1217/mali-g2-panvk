@@ -46,6 +46,7 @@
 #include "shader_enums.h"
 
 #include "util/hash_table.h"
+#include "util/log.h"
 #include "util/mesa-blake3.h"
 #include "util/u_debug.h"
 
@@ -693,8 +694,44 @@ struct vk_pipeline_precomp_shader {
    uint32_t embedded_sampler_count;
    struct vk_sampler_state *embedded_samplers;
 
+   /* Write the NIR to the pipeline cache as well.  Set for shaders a pipeline
+    * library or a ray tracing pipeline was made from: those are compiled from
+    * the NIR again as a matter of course.
+    */
+   bool keep_nir;
+
+   /* Empty when the shader came from a pipeline cache that left the NIR out.
+    * Never filled in later, the object is shared: see
+    * vk_pipeline_stage_restore_nir().
+    */
    struct blob nir_blob;
 };
+
+/* PANVK_G2_PC_NIR=1 (debug.mesa.panvk.g2.pc.nir): keep the NIR of every shader in the
+ * pipeline cache, as upstream does.  By default it is left out: the NIR is only needed to
+ * compile the same SPIR-V for another state, and can be made from the SPIR-V again then. */
+DEBUG_GET_ONCE_BOOL_OPTION(g2_pc_nir, "PANVK_G2_PC_NIR", false)
+
+/* PANVK_G2_PC_LOG=1: say each time NIR is made again for a shader the cache had without. */
+DEBUG_GET_ONCE_BOOL_OPTION(g2_pc_log, "PANVK_G2_PC_LOG", false)
+
+static bool
+vk_pipeline_precomp_shader_has_nir(const struct vk_pipeline_precomp_shader *shader)
+{
+   return shader->nir_blob.size > 0;
+}
+
+static void
+vk_pipeline_precomp_shader_keep_nir(struct vk_pipeline_precomp_shader *shader)
+{
+   if (p_atomic_read(&shader->keep_nir))
+      return;
+
+   p_atomic_set(&shader->keep_nir, true);
+
+   /* The cache remembers how large the object was without the NIR */
+   p_atomic_set(&shader->cache_obj.data_size, 0);
+}
 
 static struct vk_pipeline_precomp_shader *
 vk_pipeline_precomp_shader_ref(struct vk_pipeline_precomp_shader *shader)
@@ -772,12 +809,9 @@ fail_blob:
 }
 
 static bool
-vk_pipeline_precomp_shader_serialize(struct vk_pipeline_cache_object *obj,
-                                     struct blob *blob)
+vk_pipeline_precomp_shader_write(const struct vk_pipeline_precomp_shader *shader,
+                                 bool with_nir, struct blob *blob)
 {
-   struct vk_pipeline_precomp_shader *shader =
-      vk_pipeline_precomp_shader_from_cache_obj(obj);
-
    blob_write_uint32(blob, shader->stage);
    blob_write_bytes(blob, &shader->rs, sizeof(shader->rs));
    blob_write_bytes(blob, &shader->tess, sizeof(shader->tess));
@@ -785,10 +819,24 @@ vk_pipeline_precomp_shader_serialize(struct vk_pipeline_cache_object *obj,
    blob_write_bytes(blob, shader->embedded_samplers,
                     shader->embedded_sampler_count *
                     sizeof(*shader->embedded_samplers));
-   blob_write_uint64(blob, shader->nir_blob.size);
-   blob_write_bytes(blob, shader->nir_blob.data, shader->nir_blob.size);
+
+   const size_t nir_size = with_nir ? shader->nir_blob.size : 0;
+   blob_write_uint64(blob, nir_size);
+   blob_write_bytes(blob, shader->nir_blob.data, nir_size);
 
    return !blob->out_of_memory;
+}
+
+static bool
+vk_pipeline_precomp_shader_serialize(struct vk_pipeline_cache_object *obj,
+                                     struct blob *blob)
+{
+   struct vk_pipeline_precomp_shader *shader =
+      vk_pipeline_precomp_shader_from_cache_obj(obj);
+   const bool with_nir =
+      p_atomic_read(&shader->keep_nir) || debug_get_option_g2_pc_nir();
+
+   return vk_pipeline_precomp_shader_write(shader, with_nir, blob);
 }
 
 static struct vk_pipeline_cache_object *
@@ -835,6 +883,7 @@ vk_pipeline_precomp_shader_deserialize(struct vk_device *device,
    shader->stage = stage;
    shader->rs = rs;
    shader->tess = tess;
+   shader->keep_nir = nir_size > 0;
 
    shader->embedded_sampler_count = embedded_sampler_count;
    shader->embedded_samplers = samplers;
@@ -880,6 +929,8 @@ static nir_shader *
 vk_pipeline_precomp_shader_get_nir(const struct vk_pipeline_precomp_shader *shader,
                                    const struct nir_shader_compiler_options *nir_options)
 {
+   assert(vk_pipeline_precomp_shader_has_nir(shader));
+
    struct blob_reader blob;
    blob_reader_init(&blob, shader->nir_blob.data, shader->nir_blob.size);
 
@@ -933,32 +984,15 @@ vk_pipeline_hash_precomp_shader_stage(struct vk_device *device,
 }
 
 static VkResult
-vk_pipeline_precompile_shader(struct vk_device *device,
-                              struct vk_pipeline_cache *cache,
-                              VkPipelineCreateFlags2KHR pipeline_flags,
-                              const void *pipeline_info_pNext,
-                              const VkPipelineShaderStageCreateInfo *info,
-                              struct vk_pipeline_stage *stage)
+vk_pipeline_build_precomp_shader(struct vk_device *device,
+                                 VkPipelineCreateFlags2KHR pipeline_flags,
+                                 const void *pipeline_info_pNext,
+                                 const VkPipelineShaderStageCreateInfo *info,
+                                 const struct vk_pipeline_stage *stage,
+                                 struct vk_pipeline_precomp_shader **precomp_out)
 {
    const struct vk_device_shader_ops *ops = device->shader_ops;
    VkResult result;
-
-   if (cache != NULL) {
-      struct vk_pipeline_cache_object *cache_obj =
-         vk_pipeline_cache_lookup_object(cache,
-                                         stage->precomp_key,
-                                         sizeof(stage->precomp_key),
-                                         &pipeline_precomp_shader_cache_ops,
-                                         NULL /* cache_hit */);
-      if (cache_obj != NULL) {
-         stage->precomp = vk_pipeline_precomp_shader_from_cache_obj(cache_obj);
-         return VK_SUCCESS;
-      }
-   }
-
-   if (pipeline_flags &
-       VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
-      return VK_PIPELINE_COMPILE_REQUIRED;
 
    struct vk_pipeline_robustness_state rs;
    vk_pipeline_robustness_state_fill(&device->robustness_state, &rs,
@@ -992,7 +1026,7 @@ vk_pipeline_precompile_shader(struct vk_device *device,
       NIR_PASS(_, nir, nir_opt_dce);
    }
 
-   stage->precomp =
+   struct vk_pipeline_precomp_shader *precomp =
       vk_pipeline_precomp_shader_create(device, stage->precomp_key,
                                         sizeof(stage->precomp_key),
                                         &rs, nir,
@@ -1001,13 +1035,108 @@ vk_pipeline_precompile_shader(struct vk_device *device,
 
    vk_sampler_state_array_finish(&embedded_samplers);
    ralloc_free(nir);
-   if (stage->precomp == NULL)
+   if (precomp == NULL)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   *precomp_out = precomp;
+
+   return VK_SUCCESS;
+}
+
+/* Must be called before the stage's precomp is compiled.  If it came from a
+ * pipeline cache without its NIR, make it again from the SPIR-V.  The new
+ * object belongs to this stage alone and does not go into the cache.
+ */
+static VkResult
+vk_pipeline_stage_restore_nir(struct vk_device *device,
+                              VkPipelineCreateFlags2KHR pipeline_flags,
+                              const void *pipeline_info_pNext,
+                              const VkPipelineShaderStageCreateInfo *info,
+                              struct vk_pipeline_stage *stage)
+{
+   if (vk_pipeline_precomp_shader_has_nir(stage->precomp))
+      return VK_SUCCESS;
+
+   if (pipeline_flags &
+       VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
+      return VK_PIPELINE_COMPILE_REQUIRED;
+
+   struct vk_pipeline_precomp_shader *precomp;
+   VkResult result =
+      vk_pipeline_build_precomp_shader(device, pipeline_flags,
+                                       pipeline_info_pNext, info, stage,
+                                       &precomp);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (debug_get_option_g2_pc_log()) {
+      static uint32_t count;
+      mesa_logi("panvk-g2-pc: restored %u stage %s",
+                p_atomic_inc_return(&count),
+                mesa_shader_stage_name(stage->stage));
+   }
+
+   vk_pipeline_precomp_shader_unref(device, stage->precomp);
+   stage->precomp = precomp;
+
+   return VK_SUCCESS;
+}
+
+static VkResult
+vk_pipeline_precompile_shader(struct vk_device *device,
+                              struct vk_pipeline_cache *cache,
+                              VkPipelineCreateFlags2KHR pipeline_flags,
+                              const void *pipeline_info_pNext,
+                              const VkPipelineShaderStageCreateInfo *info,
+                              struct vk_pipeline_stage *stage)
+{
+   /* These get compiled from the NIR more than once, by design */
+   const bool keep_nir =
+      (pipeline_flags &
+       VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT) ||
+      mesa_shader_stage_is_rt(stage->stage);
+
+   if (cache != NULL) {
+      struct vk_pipeline_cache_object *cache_obj =
+         vk_pipeline_cache_lookup_object(cache,
+                                         stage->precomp_key,
+                                         sizeof(stage->precomp_key),
+                                         &pipeline_precomp_shader_cache_ops,
+                                         NULL /* cache_hit */);
+      if (cache_obj != NULL) {
+         stage->precomp = vk_pipeline_precomp_shader_from_cache_obj(cache_obj);
+         if (!keep_nir)
+            return VK_SUCCESS;
+
+         vk_pipeline_precomp_shader_keep_nir(stage->precomp);
+         return vk_pipeline_stage_restore_nir(device, pipeline_flags,
+                                              pipeline_info_pNext, info,
+                                              stage);
+      }
+   }
+
+   if (pipeline_flags &
+       VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
+      return VK_PIPELINE_COMPILE_REQUIRED;
+
+   VkResult result =
+      vk_pipeline_build_precomp_shader(device, pipeline_flags,
+                                       pipeline_info_pNext, info, stage,
+                                       &stage->precomp);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (keep_nir)
+      vk_pipeline_precomp_shader_keep_nir(stage->precomp);
 
    if (cache != NULL) {
       struct vk_pipeline_cache_object *cache_obj = &stage->precomp->cache_obj;
       cache_obj = vk_pipeline_cache_add_object(cache, cache_obj);
       stage->precomp = vk_pipeline_precomp_shader_from_cache_obj(cache_obj);
+
+      /* Another thread may have put one there first */
+      if (keep_nir)
+         vk_pipeline_precomp_shader_keep_nir(stage->precomp);
    }
 
    return VK_SUCCESS;
@@ -1036,6 +1165,24 @@ vk_pipeline_load_precomp_from_binary(struct vk_device *device,
       return vk_error(device, VK_ERROR_UNKNOWN);
 
    stage->precomp = vk_pipeline_precomp_shader_from_cache_obj(cache_obj);
+   if (!vk_pipeline_precomp_shader_has_nir(stage->precomp)) {
+      /* The memory cache already had the shader, without its NIR.  The binary
+       * has all of it.
+       */
+      vk_pipeline_precomp_shader_unref(device, stage->precomp);
+      stage->precomp = NULL;
+
+      struct blob_reader reader;
+      blob_reader_init(&reader, binary->data, binary->size);
+      cache_obj = vk_pipeline_precomp_shader_deserialize(
+         device, binary->key, sizeof(binary->key), &reader);
+      if (cache_obj == NULL)
+         return vk_error(device, VK_ERROR_UNKNOWN);
+
+      stage->precomp = vk_pipeline_precomp_shader_from_cache_obj(cache_obj);
+      if (!vk_pipeline_precomp_shader_has_nir(stage->precomp))
+         return vk_error(device, VK_ERROR_UNKNOWN);
+   }
    memcpy(stage->precomp_key, stage->precomp->cache_key,
           sizeof(stage->precomp_key));
 
@@ -1649,6 +1796,7 @@ static VkResult
 vk_graphics_pipeline_compile_shaders(struct vk_device *device,
                                      struct vk_pipeline_cache *cache,
                                      VkPipelineCreateFlags2KHR pipeline_flags,
+                                     const VkGraphicsPipelineCreateInfo *pCreateInfo,
                                      struct vk_pipeline_layout *pipeline_layout,
                                      struct vk_graphics_pipeline_compile_info *compile_info,
                                      VkPipelineCreationFeedback *stage_feedbacks)
@@ -1794,6 +1942,28 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
       if (pipeline_flags &
           VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
          return VK_PIPELINE_COMPILE_REQUIRED;
+
+      /* Imported stages always have their NIR, see keep_nir in
+       * vk_pipeline_precompile_shader().
+       */
+      for (uint32_t i = compile_info->partition[p]; i < compile_info->partition[p + 1]; i++) {
+         struct vk_pipeline_stage *stage = &compile_info->stages[i];
+         if (stage->imported)
+            continue;
+
+         for (uint32_t j = 0; j < pCreateInfo->stageCount; j++) {
+            if (vk_to_mesa_shader_stage(pCreateInfo->pStages[j].stage) != stage->stage)
+               continue;
+
+            result = vk_pipeline_stage_restore_nir(device, pipeline_flags,
+                                                   pCreateInfo->pNext,
+                                                   &pCreateInfo->pStages[j],
+                                                   stage);
+            if (result != VK_SUCCESS)
+               return result;
+            break;
+         }
+      }
 
       struct vk_shader_compile_info infos[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
       for (uint32_t i = compile_info->partition[p]; i < compile_info->partition[p + 1]; i++) {
@@ -2178,6 +2348,7 @@ vk_create_graphics_pipeline(struct vk_device *device,
 
       result = vk_graphics_pipeline_compile_shaders(device, cache,
                                                     pipeline_flags,
+                                                    pCreateInfo,
                                                     pipeline_layout,
                                                     &compile_info,
                                                     stage_feedbacks);
@@ -2439,6 +2610,7 @@ static VkResult
 vk_pipeline_compile_compute_stage(struct vk_device *device,
                                   struct vk_pipeline_cache *cache,
                                   struct vk_compute_pipeline *pipeline,
+                                  const VkComputePipelineCreateInfo *pCreateInfo,
                                   struct vk_pipeline_layout *pipeline_layout,
                                   struct vk_pipeline_stage *stage,
                                   bool *cache_hit)
@@ -2461,6 +2633,12 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
    if (pipeline->base.flags &
        VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
       return VK_PIPELINE_COMPILE_REQUIRED;
+
+   result = vk_pipeline_stage_restore_nir(device, pipeline->base.flags,
+                                          pCreateInfo->pNext,
+                                          &pCreateInfo->stage, stage);
+   if (result != VK_SUCCESS)
+      return result;
 
    const struct nir_shader_compiler_options *nir_options =
       ops->get_nir_options(device->physical, stage->stage,
@@ -2639,6 +2817,7 @@ vk_create_compute_pipeline(struct vk_device *device,
          goto fail_pipeline;
 
       result = vk_pipeline_compile_compute_stage(device, cache, pipeline,
+                                                 pCreateInfo,
                                                  pipeline_layout, &stage,
                                                  &cache_hit);
       if (result != VK_SUCCESS)
@@ -4111,7 +4290,7 @@ vk_create_pipeline_binary_from_precomp(struct vk_device *device,
    struct blob blob;
    blob_init(&blob);
 
-   if (!vk_pipeline_precomp_shader_serialize(&precomp->cache_obj, &blob))
+   if (!vk_pipeline_precomp_shader_write(precomp, true, &blob))
       result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    if (result == VK_SUCCESS) {
@@ -4170,8 +4349,11 @@ vk_lookup_create_precomp_binary(struct vk_device *device,
 
    struct vk_pipeline_precomp_shader *precomp =
       vk_pipeline_precomp_shader_from_cache_obj(cache_obj);
-   VkResult result = vk_create_pipeline_binary_from_precomp(
-      device, precomp, alloc, out_binary_h);
+   VkResult result = VK_PIPELINE_BINARY_MISSING_KHR;
+   if (vk_pipeline_precomp_shader_has_nir(precomp)) {
+      result = vk_create_pipeline_binary_from_precomp(
+         device, precomp, alloc, out_binary_h);
+   }
    vk_pipeline_precomp_shader_unref(device, precomp);
 
    return result;

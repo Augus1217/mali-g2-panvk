@@ -52,6 +52,7 @@ sudo apt install meson ninja-build glslang-tools pkg-config python3-mako python3
 | `OPT=0` | 按 Armv8-A 编译，默认是 Armv8.6-A。 |
 | `PGO=off` | 不用 [profile](android/pgo/README.md)。 |
 | `GRALLOC=0` | 只用于 `build.sh`：去掉 IMapper 4.0 代码。 |
+| `FRAYXEL=0` | 去掉 [Frayxel](src/panfrost/vulkan/frayxel/LICENSE) 2× 补帧。`build.sh` 默认编入此功能（`FRAYXEL=1`）。要启用它，在 O3 驱动助手中选择 **Frayxel 2×**，或设置 `PANVK_G2_FRAMEGEN=6`，然后重启游戏。 |
 | `LSFG=1` | 只用于 `build.sh`：编入 [LSFG](src/panfrost/vulkan/lsfg/LICENSE.md) 补帧。这样编出的驱动整体按 GPL-3.0-or-later 授权。 |
 | `JOBS` | 只用于 `build-linux.sh`：编译任务数。 |
 

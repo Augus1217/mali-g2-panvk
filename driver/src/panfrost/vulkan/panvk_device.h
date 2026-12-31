@@ -130,6 +130,7 @@ struct panvk_device {
 
    /* PANVK_G2_RECORD_THREAD, NULL without it. */
    struct panvk_g2_rec *g2_rec;
+   bool g2_queue_reuse;
 
    /* NULL without it. */
    struct panvk_desc_order *desc_order;

@@ -4,6 +4,9 @@
  */
 
 #include <gtest/gtest.h>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
 #include "util/ralloc.h"
 
 TEST(LinearAlloc, Basic)
@@ -88,4 +91,58 @@ TEST(LinearAlloc, Options)
    }
 
    ralloc_free(ctx);
+}
+
+TEST(LinearAlloc, ResetRetainsFirstBuffer)
+{
+   for (unsigned min_size : {2048u, 8192u}) {
+      void *parent = ralloc_context(NULL);
+      linear_opts opts = {};
+      opts.min_buffer_size = min_size;
+      linear_ctx *ctx = linear_context_with_opts(parent, &opts);
+      ASSERT_NE(ctx, nullptr);
+      void *first = linear_alloc_child(ctx, 1);
+#ifndef NDEBUG
+      size_t initial_size = ralloc_total_size(ctx);
+#endif
+      for (unsigned round = 0; round < 8; round++) {
+         for (unsigned i = 0; i < 20; i++) {
+            void *p = linear_alloc_child(ctx, 1024);
+            ASSERT_NE(p, nullptr);
+            EXPECT_EQ((uintptr_t)p % 8, 0u);
+            memset(p, 0xff, 1024);
+         }
+         ASSERT_NE(linear_alloc_child(ctx, 1024 * 1024), nullptr);
+         linear_reset_context(ctx);
+#ifndef NDEBUG
+         EXPECT_EQ(ralloc_total_size(ctx), initial_size);
+#endif
+         EXPECT_EQ(ralloc_parent_of_linear_context(ctx), parent);
+         EXPECT_EQ(linear_zalloc_child(ctx, 8), first);
+         EXPECT_EQ(*(uint64_t *)first, 0u);
+         linear_reset_context(ctx);
+         linear_reset_context(ctx);
+      }
+      linear_free_context(ctx);
+      ralloc_free(parent);
+   }
+   linear_reset_context(NULL);
+}
+
+TEST(LinearAlloc, ResetReleasesChildren)
+{
+   void *parent = ralloc_context(NULL);
+   linear_ctx *ctx = linear_context(parent);
+   linear_ctx *child = linear_context(ctx);
+   unsigned destroyed = 0;
+   unsigned **observer = ralloc(child, unsigned *);
+   *observer = &destroyed;
+   ralloc_set_destructor(observer, [](void *p) { ++**(unsigned **)p; });
+   ASSERT_NE(linear_alloc_child(child, 1024 * 1024), nullptr);
+   linear_reset_context(ctx);
+   EXPECT_EQ(destroyed, 1u);
+   linear_reset_context(ctx);
+   EXPECT_EQ(destroyed, 1u);
+   EXPECT_EQ(ralloc_parent_of_linear_context(ctx), parent);
+   ralloc_free(parent);
 }

@@ -2,6 +2,21 @@
 
 [简体中文](CHANGELOG.zh-CN.md)
 
+## [0.1.0-preview.5](../../releases/tag/v0.1.0-preview.5) - 2026-12-30
+
+- New frame generation mode in Android apps: Frayxel 2×, by [shiquc](https://github.com/shiquc/Frayxel-Frame-Generation).
+- The frame rate overlay and frame generation work in apps that bring their own Vulkan loader, such as S2Arm.
+- S2Arm: geometry shaders, tessellation and transform feedback are on by default.
+- Fixed apps closing when many large shaders compile at once.
+- Very long shaders compile in about half the time.
+- Pipeline caches are smaller and load faster.
+- Compute workgroups can have up to 1024 invocations.
+
+## O3 Driver Assistant 0.13 - 2026-12-30
+
+- Frayxel 2× in the frame generation setting.
+- With DroidDeck installed, downloads the ZIP for other Android apps as well.
+
 ## [0.1.0-o1-experimental.2](../../releases/tag/v0.1.0-o1-experimental.2) - 2026-12-29
 
 - XRing O1: fixed the driver failing to start on the Xiaomi Pad 7S Pro.

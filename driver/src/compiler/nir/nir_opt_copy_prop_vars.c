@@ -348,6 +348,21 @@ clone_copies_dynarray_from_src(struct copies_dynarray *dst,
    util_dynarray_append_dynarray(&dst->arr, &src->arr);
 }
 
+/* Frees the array of a hash table entry if this copies structure cloned or
+ * created it.  Arrays inherited from the parent control flow node stay, the
+ * parent still uses them.
+ */
+static void
+free_owned_copies_array(struct copies *copies, struct hash_entry *ht_entry)
+{
+   if (!copies_owns_ht_entry(copies, ht_entry))
+      return;
+
+   struct copies_dynarray *copies_array = ht_entry->data;
+   util_dynarray_fini(&copies_array->arr);
+   ralloc_free(copies_array);
+}
+
 /* Gets copies array from the hash table entry or clones the source array if
  * the hash entry contains NULL. The values are not cloned when the hash table
  * is created because its expensive to clone everything and most value will
@@ -568,6 +583,7 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
                                                   &entry_removed);
 
          if (copies_array->arr.size == 0) {
+            free_owned_copies_array(copies, ht_entry);
             _mesa_hash_table_remove(&copies->ht, ht_entry);
          }
       }
@@ -592,7 +608,10 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
                                                &entry, &entry_removed);
 
       if (copies_array->size == 0) {
-         _mesa_hash_table_remove_key(&copies->ht, deref->_path->path[0]->var);
+         struct hash_entry *ht_entry =
+            _mesa_hash_table_search(&copies->ht, write_var);
+         free_owned_copies_array(copies, ht_entry);
+         _mesa_hash_table_remove(&copies->ht, ht_entry);
       }
 
       /*
@@ -611,8 +630,10 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
 
             kill_source_aliases_copy_array(state, &other_cpda->arr, deref);
 
-            if (other_cpda->arr.size == 0)
+            if (other_cpda->arr.size == 0) {
+               free_owned_copies_array(copies, ht_entry);
                _mesa_hash_table_remove(&copies->ht, ht_entry);
+            }
          }
       }
 
@@ -982,6 +1003,7 @@ invalidate_copies_for_cf_node(struct copy_prop_var_state *state,
          }
 
          if (copies_array->arr.size == 0) {
+            free_owned_copies_array(copies, ht_entry);
             _mesa_hash_table_remove(&copies->ht, ht_entry);
          }
       }
@@ -996,6 +1018,12 @@ invalidate_copies_for_cf_node(struct copy_prop_var_state *state,
       nir_deref_instr *deref_written = (nir_deref_instr *)entry->key;
       nir_deref_and_path deref = { deref_written, NULL };
       kill_aliases(state, copies, &deref, (uintptr_t)entry->data);
+
+      /* kill_aliases() keeps no reference to the path. */
+      if (deref._path) {
+         nir_deref_path_finish(deref._path);
+         ralloc_free(deref._path);
+      }
    }
 }
 
@@ -1499,6 +1527,14 @@ static void
 clear_copies_structure(struct copy_prop_var_state *state,
                        struct copies *copies)
 {
+   /* Nothing refers to the arrays of a finished node any more.  Keeping them
+    * until the end of the pass costs one copy of the table for each control
+    * flow node, which is gigabytes for large shaders with many branches.
+    */
+   hash_table_foreach(&copies->ht, ht_entry)
+      free_owned_copies_array(copies, ht_entry);
+   _mesa_hash_table_clear(&copies->ht, NULL);
+
    list_add(&copies->node, &state->unused_copy_structs_list);
 }
 

@@ -174,6 +174,30 @@ g2_is_memory_write(const bi_instr *I)
    return msg == BIFROST_MESSAGE_STORE || msg == BIFROST_MESSAGE_ATOMIC;
 }
 
+static unsigned
+g2_memory_space(const bi_context *ctx, const bi_instr *I)
+{
+   if (!(ctx->g2_latency & BITFIELD_BIT(30)) || ctx->arch != 15 ||
+       ctx->stage != MESA_SHADER_FRAGMENT || ctx->nir->info.internal ||
+       ctx->inputs->is_blend || !g2_is_tracked_access(I))
+      return 0;
+   if (va_direct_tls_words(I))
+      return 1;
+   switch (I->op) {
+   case BI_OPCODE_LD_PKA_I8:
+   case BI_OPCODE_LD_PKA_I16:
+   case BI_OPCODE_LD_PKA_I24:
+   case BI_OPCODE_LD_PKA_I32:
+   case BI_OPCODE_LD_PKA_I48:
+   case BI_OPCODE_LD_PKA_I64:
+   case BI_OPCODE_LD_PKA_I96:
+   case BI_OPCODE_LD_PKA_I128:
+      return 2;
+   default:
+      return 0;
+   }
+}
+
 static uint64_t
 g2_tls_mask(const bi_instr *I, unsigned latency)
 {
@@ -187,17 +211,19 @@ g2_tls_mask(const bi_instr *I, unsigned latency)
  * writes when it is a load. */
 static uint8_t
 g2_memory_waits(const struct bi_scoreboard_state *st, const bi_instr *I, unsigned latency,
-                const uint64_t *tls, uint64_t mask)
+                const uint64_t *tls, uint64_t mask,
+                const uint8_t *spaces, unsigned space)
 {
    if (!g2_is_tracked_access(I))
       return 0;
 
    uint8_t waits = ((latency & 1) && !g2_is_memory_write(I)) ? st->store : st->memory;
-   if (mask) {
-      u_foreach_bit(slot, waits) {
-         if (tls[slot] && !(tls[slot] & mask))
-            waits &= ~BITFIELD_BIT(slot);
-      }
+   if (!mask && !space)
+      return waits;
+   u_foreach_bit(slot, waits) {
+      if ((space && spaces[slot] && space != spaces[slot]) ||
+          (mask && tls[slot] && !(tls[slot] & mask)))
+         waits &= ~BITFIELD_BIT(slot);
    }
    return waits;
 }
@@ -205,15 +231,19 @@ g2_memory_waits(const struct bi_scoreboard_state *st, const bi_instr *I, unsigne
 /* Update the scoreboard model to assign an instruction to a given slot */
 
 static void
-bi_push_instr(struct bi_scoreboard_state *st, bi_instr *I, uint64_t *tls, uint64_t mask)
+bi_push_instr(struct bi_scoreboard_state *st, bi_instr *I, uint64_t *tls, uint64_t mask,
+              uint8_t *spaces, unsigned space)
 {
    if (bi_get_opcode_props(I)->sr_write)
       st->write[I->slot] |= bi_write_mask(I);
 
    if (g2_is_tracked_access(I)) {
-      if (st->memory & BITFIELD_BIT(I->slot))
+      if (st->memory & BITFIELD_BIT(I->slot)) {
          mask = mask && tls[I->slot] ? mask | tls[I->slot] : 0;
+         space = space == spaces[I->slot] ? space : 0;
+      }
       tls[I->slot] = mask;
+      spaces[I->slot] = space;
       st->memory |= BITFIELD_BIT(I->slot);
       if (g2_is_memory_write(I))
          st->store |= BITFIELD_BIT(I->slot);
@@ -225,8 +255,10 @@ bi_push_instr(struct bi_scoreboard_state *st, bi_instr *I, uint64_t *tls, uint64
 
    /* A memory barrier orders the loads around it, also with PAN_G2_LATENCY bit 0: what follows
     * waits for the accesses in front of it as if they were writes. */
-   if (bi_is_scheduling_barrier(I))
+   if (bi_is_scheduling_barrier(I)) {
       st->store |= st->memory;
+      memset(spaces, 0, BI_NUM_SLOTS * sizeof(*spaces));
+   }
 }
 
 static uint8_t MUST_CHECK
@@ -259,7 +291,8 @@ bi_depend_on_writers(struct bi_scoreboard_state *st, uint64_t regmask)
 
 static void
 bi_set_dependencies(bi_context *ctx, bi_instr *I, struct bi_scoreboard_state *st,
-                    const uint64_t *tls, uint64_t mask)
+                    const uint64_t *tls, uint64_t mask,
+                    const uint8_t *spaces, unsigned space)
 {
    /* Depend on writers to handle read-after-write and write-after-write
     * dependencies. Write-after-read dependencies are handled in the hardware
@@ -277,7 +310,7 @@ bi_set_dependencies(bi_context *ctx, bi_instr *I, struct bi_scoreboard_state *st
 
    /* Serialize memory access, but for loads among themselves and vertex outputs
     * (PAN_G2_LATENCY) */
-   u_foreach_bit(slot, g2_memory_waits(st, I, ctx->g2_latency, tls, mask))
+   u_foreach_bit(slot, g2_memory_waits(st, I, ctx->g2_latency, tls, mask, spaces, space))
       I->flow |= bi_pop_slot(st, slot);
 
    /* We need to wait for all general slots before a barrier. The reason is
@@ -324,13 +357,15 @@ scoreboard_block_update(bi_context *ctx, bi_block *blk)
 
    struct bi_scoreboard_state state = blk->scoreboard_in;
    uint64_t tls[BI_NUM_SLOTS] = {0};
+   uint8_t spaces[BI_NUM_SLOTS] = {0};
 
    /* Assign locally */
 
    bi_foreach_instr_in_block(blk, I) {
       uint64_t mask = g2_tls_mask(I, ctx->g2_latency);
-      bi_set_dependencies(ctx, I, &state, tls, mask);
-      bi_push_instr(&state, I, tls, mask);
+      unsigned space = g2_memory_space(ctx, I);
+      bi_set_dependencies(ctx, I, &state, tls, mask, spaces, space);
+      bi_push_instr(&state, I, tls, mask, spaces, space);
    }
 
    /* Insert a wait for varyings at the end of the block.
@@ -697,8 +732,10 @@ static void
 g2_check_block(bi_context *ctx, bi_block *blk, struct bi_scoreboard_state *st, unsigned *bad)
 {
    uint64_t tls[BI_NUM_SLOTS] = {0};
+   uint8_t spaces[BI_NUM_SLOTS] = {0};
    bi_foreach_instr_in_block(blk, I) {
       uint64_t mask = g2_tls_mask(I, ctx->g2_latency);
+      unsigned space = g2_memory_space(ctx, I);
       uint8_t need = 0;
       uint64_t regs = bi_read_mask(I) | bi_write_mask(I);
 
@@ -710,7 +747,7 @@ g2_check_block(bi_context *ctx, bi_block *blk, struct bi_scoreboard_state *st, u
       if (bi_ld_vary_writes_hidden_register(I))
          need |= st->varying;
 
-      need |= g2_memory_waits(st, I, ctx->g2_latency, tls, mask);
+      need |= g2_memory_waits(st, I, ctx->g2_latency, tls, mask, spaces, space);
 
       if (I->op == BI_OPCODE_BARRIER) {
          for (unsigned i = 0; i < VA_NUM_GENERAL_SLOTS; ++i) {
@@ -726,7 +763,7 @@ g2_check_block(bi_context *ctx, bi_block *blk, struct bi_scoreboard_state *st, u
       }
 
       /* What a missing wait leaves pending stays pending: one report per message */
-      bi_push_instr(st, I, tls, mask);
+      bi_push_instr(st, I, tls, mask, spaces, space);
 
       uint8_t pop = 0;
 

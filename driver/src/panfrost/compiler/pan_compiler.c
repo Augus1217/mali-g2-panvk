@@ -152,6 +152,14 @@ pan_g2_bda_push(void)
 DEBUG_GET_ONCE_NUM_OPTION(g2_ubo_push, "PAN_G2_UBO_PUSH",
                           DETECT_OS_LINUX && !DETECT_OS_ANDROID ? 215 : 23)
 
+DEBUG_GET_ONCE_BOOL_OPTION(g2_ssbo_pair, "PAN_G2_SSBO_PAIR", false)
+
+bool
+pan_g2_guarded_ssbo_vec2(void)
+{
+   return debug_get_option_g2_ssbo_pair();
+}
+
 unsigned
 pan_g2_ubo_push(void)
 {
@@ -423,7 +431,7 @@ pan_g2_compiler_key(void)
       pan_g2_uniform_if_min() | (pan_g2_empty_if() << 16) | (pan_g2_cbuf_addr() << 24),
       pan_g2_bda_push(),       pan_g2_hoist(),
       pan_g2_ra_tight(),       pan_g2_resched() | ((pan_g2_isel() >> 29) << 1) |
-                                 (pan_g2_latency() & (BITFIELD_RANGE(16, 4) | BITFIELD_RANGE(21, 9))),
+                                 (pan_g2_latency() & BITFIELD_RANGE(16, 15)),
       pan_g2_ssa_slack(),
       flags,                   pan_g2_preload_direct(), pan_g2_link_vary(),
       (pan_g2_gcm_vn() & 0xff) | ((pan_g2_spill() & 15) << 8) | (pan_g2_quad_clper() << 12) |
@@ -439,7 +447,12 @@ pan_g2_compiler_key(void)
    /* Switches that came later only take part when they are set. */
    const size_t key_size =
       sizeof(vals) - (late ? 0 : gcm_hi ? sizeof(vals[0]) : 2 * sizeof(vals[0]));
-   return _mesa_hash_data(vals, key_size) | 1;
+   uint32_t key = _mesa_hash_data(vals, key_size);
+   if (pan_g2_guarded_ssbo_vec2()) {
+      const uint32_t guarded[] = {key, 0x47563231};
+      key = _mesa_hash_data(guarded, sizeof(guarded));
+   }
+   return key | 1;
 }
 
 const nir_shader_compiler_options *

@@ -23,6 +23,8 @@ struct panvk_priv_bo {
       uint64_t dev;
       void *host;
    } addr;
+   /* addr.host goes away with bo, there is nothing to unmap */
+   bool host_is_bo;
 };
 
 /* G2 diagnostics: with debug.mesa.panvk.g2.log.alloc=1 (or PANVK_G2_LOG_ALLOC=1),

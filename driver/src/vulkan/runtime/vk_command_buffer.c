@@ -74,12 +74,23 @@ vk_command_buffer_init(struct vk_command_pool *pool,
 void
 vk_command_buffer_reset(struct vk_command_buffer *command_buffer)
 {
+   vk_command_buffer_reset_with_queue_reuse(command_buffer, false);
+}
+
+void
+vk_command_buffer_reset_with_queue_reuse(struct vk_command_buffer *command_buffer,
+                                         bool reuse)
+{
    vk_dynamic_graphics_state_clear(&command_buffer->dynamic_graphics_state);
    command_buffer->state = MESA_VK_COMMAND_BUFFER_STATE_INITIAL;
    command_buffer->record_result = VK_SUCCESS;
    vk_command_buffer_reset_render_pass(command_buffer);
-   if (command_buffer->cmd_queue.ctx)
-      vk_cmd_queue_reset(&command_buffer->cmd_queue);
+   if (command_buffer->cmd_queue.ctx) {
+      if (reuse)
+         vk_cmd_queue_reset_reuse(&command_buffer->cmd_queue);
+      else
+         vk_cmd_queue_reset(&command_buffer->cmd_queue);
+   }
    vk_meta_object_list_reset(command_buffer->base.device,
                              &command_buffer->meta_objects);
    util_dynarray_foreach (&command_buffer->labels, VkDebugUtilsLabelEXT, label)

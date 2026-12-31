@@ -598,6 +598,7 @@ render_state_set_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
 
 #if PAN_ARCH == 15
 DEBUG_GET_ONCE_BOOL_OPTION(g2_wide_tile, "PANVK_G2_WIDE_TILE", false)
+DEBUG_GET_ONCE_BOOL_OPTION(g2_small_tile, "PANVK_G2_SMALL_TILE", false)
 
 /* PANVK_G2_PRICE_ATT (debug.mesa.panvk.g2.price.att): MEASUREMENT ONLY, the images come out
  * wrong. Prices what loading and writing back attachments costs per pass (some applications split a
@@ -852,6 +853,13 @@ panvk_per_arch(cmd_select_tile_size)(struct panvk_cmd_buffer *cmdbuf)
       GENX(pan_select_fb_tile_size)(fb);
 
 #if PAN_ARCH == 15
+      if (fb->sample_count == 1 && fb->rt_count == 1 &&
+          fb->width_px <= 128 && fb->height_px <= 128 &&
+          fb->tile_size_px == 4096 && debug_get_option_g2_small_tile()) {
+         fb->tile_size_px = 1024;
+         fb->tile_rt_alloc_B /= 4;
+      }
+
       if (fb->sample_count == 1 && fb->rt_count >= 3 && fb->tile_size_px == 1024 &&
           fb->tile_rt_alloc_B > fb->tile_rt_budget_B / 2 &&
           fb->tile_rt_alloc_B <= fb->tile_rt_budget_B &&

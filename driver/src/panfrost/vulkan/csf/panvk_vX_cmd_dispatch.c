@@ -591,6 +591,7 @@ DEBUG_GET_ONCE_BOOL_OPTION(g2_wls_pad, "PANVK_G2_WLS_PAD", !DETECT_OS_ANDROID)
 DEBUG_GET_ONCE_NUM_OPTION(g2_dispatch_pack, "PANVK_G2_DISPATCH_PACK", 0)
 DEBUG_GET_ONCE_NUM_OPTION(g2_task_threads, "PANVK_G2_TASK_THREADS", DETECT_OS_ANDROID ? 4 : 3)
 DEBUG_GET_ONCE_BOOL_OPTION(g2_indirect_reg_task, "PANVK_G2_INDIRECT_REG_TASK", false)
+DEBUG_GET_ONCE_NUM_OPTION(g2_indirect_task_groups, "PANVK_G2_INDIRECT_TASK_GROUPS", 0)
 
 static unsigned
 g2_indirect_task_increment(const struct panvk_shader_variant *cs,
@@ -605,6 +606,31 @@ g2_indirect_task_increment(const struct panvk_shader_variant *cs,
    const unsigned resident = pan_compute_max_thread_count(props, cs->info.work_reg_count);
    const unsigned per_task = DIV_ROUND_UP(resident, props->max_tasks_per_core);
    return CLAMP(per_task / threads, 1u, increment);
+}
+
+static unsigned
+g2_indirect_task_groups(const struct panvk_shader_variant *cs,
+                        const struct pan_kmod_dev_props *props, unsigned increment)
+{
+   const int64_t live = panvk_g2_live(PANVK_G2_LIVE_INDIRECT_REG_TASK, -1);
+   const bool override_groups = live == 2 || live == 3;
+   if (cs->info.wls_size) {
+      const bool reg_task = (live == -1 || override_groups)
+                               ? debug_get_option_g2_indirect_reg_task()
+                               : live == 1;
+      return reg_task ? g2_indirect_task_increment(cs, props, increment) : increment;
+   }
+
+   const int64_t groups = live == -1 ? debug_get_option_g2_indirect_task_groups()
+                                     : (override_groups ? live - 1 : 0);
+   const struct pan_compute_dim *local = &cs->cs.local_size;
+   if ((groups != 1 && groups != 2) || groups >= increment ||
+       local->x != 32 || local->y != 1 || local->z != 1 || cs->gs.poly ||
+       cs->info.has_shader_clk_instr || cs->info.work_reg_count <= 32 ||
+       cs->bin_size < 128 * 1024)
+      return increment;
+
+   return groups;
 }
 
 static unsigned
@@ -984,11 +1010,9 @@ panvk_per_arch(cmd_dispatch_shader)(
       wg_per_task = pan_calc_workgroups_per_task(&cs->cs.local_size,
                                                  &phys_dev->kmod.dev->props);
 #if PAN_ARCH == 15
-   if (indirect && !cmdbuf->state.g2_meta_compute &&
-       panvk_g2_live(PANVK_G2_LIVE_INDIRECT_REG_TASK,
-                     debug_get_option_g2_indirect_reg_task()) == 1) {
-      const unsigned groups = g2_indirect_task_increment(cs, &phys_dev->kmod.dev->props,
-                                                         wg_per_task);
+   if (indirect && !cmdbuf->state.g2_meta_compute) {
+      const unsigned groups = g2_indirect_task_groups(cs, &phys_dev->kmod.dev->props,
+                                                      wg_per_task);
       if (panvk_g2_diagnostics && groups != wg_per_task)
          panvk_g2_trace("indirect task regs=%u groups=%u->%u", cs->info.work_reg_count,
                         wg_per_task, groups);

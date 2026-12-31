@@ -27,8 +27,6 @@
 #include "vk_common_entrypoints.h"
 #include "vk_queue.h"
 
-DEBUG_GET_ONCE_NUM_OPTION(g2_record_thread, "PANVK_G2_RECORD_THREAD", 8)
-
 /* Commands handed to the worker at a time: few enough for it to start early, enough for the hand
  * over not to count. */
 #define REC_CHUNK 192
@@ -583,9 +581,10 @@ rec_start(void *data)
 }
 
 void
-panvk_g2_rec_init(struct panvk_device *dev)
+panvk_g2_rec_init(struct panvk_device *dev, unsigned default_mode)
 {
-   const unsigned option = debug_get_option_g2_record_thread();
+   const char *value = debug_get_option_cached("PANVK_G2_RECORD_THREAD", NULL);
+   const unsigned option = debug_parse_num_option(value, default_mode);
    mesa_logi("panvk g2: record.thread=%d", option);
    const unsigned mode = option & REC_AUTO ? option | REC_WORKER : option;
    if (!(mode & (REC_SAME_THREAD | REC_WORKER)))

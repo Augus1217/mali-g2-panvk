@@ -2642,6 +2642,20 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
 
+   if (PAN_ARCH == 15 && pan_g2_guarded_ssbo_vec2() &&
+       panvk_ssbo_robustness(rs) != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT) {
+      bool vec2_progress;
+      do {
+         vec2_progress = false;
+         NIR_PASS(vec2_progress, nir, nir_opt_copy_prop);
+         NIR_PASS(vec2_progress, nir, nir_opt_algebraic);
+         NIR_PASS(vec2_progress, nir, nir_opt_constant_folding);
+         NIR_PASS(vec2_progress, nir, nir_opt_cse);
+         NIR_PASS(vec2_progress, nir, nir_opt_dce);
+      } while (vec2_progress);
+      NIR_PASS(_, nir, pan_nir_g2_guarded_ssbo_vec2);
+   }
+
    /* nir_lower_ssbo lowers SSBO writes to unbounded store_global, so the
     * descriptor-level bounds check Mali HW does for native buffer
     * loads/stores is bypassed. Insert software bounds checks here for SSBO
@@ -3660,6 +3674,18 @@ panvk_shader_upload(struct panvk_device *dev,
       }
    }
 #endif
+
+   /* From here on the code is only read to write a pipeline cache or a binary. The GPU does not
+    * write to it, so the mapping it was uploaded through serves for that and the copy can go: a
+    * game has thousands of shaders. kbase maps code uncached whatever the flag says, so a cache
+    * is written at half the speed there (510 against 1060 MB/s on a v15 tablet). */
+   const void *uploaded = panvk_priv_mem_host_addr(shader->code_mem);
+   if (shader->own_bin && uploaded &&
+       (panvk_priv_mem_bo(shader->code_mem)->bo->flags & PAN_KMOD_BO_FLAG_WB_MMAP)) {
+      free((void *)shader->bin_ptr);
+      shader->bin_ptr = uploaded;
+      shader->own_bin = false;
+   }
 
 #if PAN_ARCH >= 9
    /* The inline constant pool is addressed as PC plus a 32-bit offset */
@@ -5395,6 +5421,65 @@ panvk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    return result;
 }
 
+/* The per-variant tables are several KiB, and zero but for a few words.  Written as they are
+ * they were a quarter of a game's pipeline cache, so write them as runs: how many zero words,
+ * how many words to copy, the words.  A lone zero is copied, it costs no more than a new run. */
+static void
+panvk_blob_write_sparse(struct blob *blob, const void *data, size_t size)
+{
+   const uint8_t *bytes = data;
+   const size_t words = size / 4;
+   size_t i = 0;
+
+#define WORD_IS_ZERO(w) (!memcmp(bytes + (w) * 4, "\0\0\0", 4))
+   while (i < words) {
+      size_t zeros = 0, copied = 0;
+
+      while (i + zeros < words && zeros < UINT16_MAX && WORD_IS_ZERO(i + zeros))
+         zeros++;
+      i += zeros;
+
+      while (i + copied < words && copied < UINT16_MAX &&
+             !(WORD_IS_ZERO(i + copied) &&
+               (i + copied + 1 == words || WORD_IS_ZERO(i + copied + 1))))
+         copied++;
+
+      blob_write_uint32(blob, zeros | (copied << 16));
+      blob_write_bytes(blob, bytes + i * 4, copied * 4);
+      i += copied;
+   }
+#undef WORD_IS_ZERO
+
+   blob_write_bytes(blob, bytes + words * 4, size - words * 4);
+}
+
+static void
+panvk_blob_read_sparse(struct blob_reader *blob, void *data, size_t size)
+{
+   uint8_t *bytes = data;
+   const size_t words = size / 4;
+   size_t i = 0;
+
+   memset(data, 0, size);
+
+   while (i < words) {
+      const uint32_t run = blob_read_uint32(blob);
+      const size_t zeros = run & 0xffff, copied = run >> 16;
+
+      /* An empty run would never end */
+      if (blob->overrun || !run || zeros + copied > words - i) {
+         blob->overrun = true;
+         return;
+      }
+
+      i += zeros;
+      blob_copy_bytes(blob, bytes + i * 4, copied * 4);
+      i += copied;
+   }
+
+   blob_copy_bytes(blob, bytes + words * 4, size - words * 4);
+}
+
 static VkResult
 shader_desc_info_deserialize(struct panvk_device *dev,
                              struct blob_reader *blob,
@@ -5450,7 +5535,7 @@ shader_desc_info_deserialize(struct panvk_device *dev,
                    sizeof(*shader->desc_info.dyn_bufs.map) *
                       shader->desc_info.dyn_bufs.count);
    shader->desc_info.fs_varying_attr_desc_count = blob_read_uint32(blob);
-   blob_copy_bytes(blob, &shader->desc_info.g2_mem, sizeof(shader->desc_info.g2_mem));
+   panvk_blob_read_sparse(blob, &shader->desc_info.g2_mem, sizeof(shader->desc_info.g2_mem));
 #if PAN_ARCH == 15
    if (blob->overrun || shader->desc_info.g2_mem.count > PANVK_G2_MEM_USES)
       return panvk_error(shader, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
@@ -5471,15 +5556,15 @@ panvk_deserialize_shader_variant(struct vk_device *vk_dev,
    struct pan_shader_info info;
    VkResult result;
 
-   blob_copy_bytes(blob, &info, sizeof(info));
+   panvk_blob_read_sparse(blob, &info, sizeof(info));
    if (blob->overrun)
       return panvk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
    shader->info = info;
-   blob_copy_bytes(blob, &shader->fau, sizeof(shader->fau));
+   panvk_blob_read_sparse(blob, &shader->fau, sizeof(shader->fau));
    /* A lowered geometry shader is a COMPUTE variant; what the draw path needs to run it lives
     * here, not in pan_shader_info, so it has to travel with the binary. */
-   blob_copy_bytes(blob, &shader->gs, sizeof(shader->gs));
+   panvk_blob_read_sparse(blob, &shader->gs, sizeof(shader->gs));
 
    switch (shader->info.stage) {
    case MESA_SHADER_COMPUTE:
@@ -5585,10 +5670,10 @@ panvk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
    shader->num_variants = num_variants;
 #if PAN_ARCH >= 10
    if (stage == MESA_SHADER_GEOMETRY)
-      blob_copy_bytes(blob, &shader->gs_info, sizeof(shader->gs_info));
+      panvk_blob_read_sparse(blob, &shader->gs_info, sizeof(shader->gs_info));
    if (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_TESS_EVAL ||
        stage == MESA_SHADER_GEOMETRY)
-      blob_copy_bytes(blob, &shader->xfb, sizeof(shader->xfb));
+      panvk_blob_read_sparse(blob, &shader->xfb, sizeof(shader->xfb));
    if (stage == MESA_SHADER_TESS_CTRL || stage == MESA_SHADER_GEOMETRY ||
        (stage == MESA_SHADER_VERTEX && num_variants > PANVK_VS_VARIANT_XFB))
       p_atomic_set(&device->poly_seen, 1);
@@ -5647,7 +5732,7 @@ shader_desc_info_serialize(struct blob *blob,
                     sizeof(*shader->desc_info.dyn_bufs.map) *
                        shader->desc_info.dyn_bufs.count);
    blob_write_uint32(blob, shader->desc_info.fs_varying_attr_desc_count);
-   blob_write_bytes(blob, &shader->desc_info.g2_mem, sizeof(shader->desc_info.g2_mem));
+   panvk_blob_write_sparse(blob, &shader->desc_info.g2_mem, sizeof(shader->desc_info.g2_mem));
 #endif
 }
 
@@ -5656,9 +5741,9 @@ panvk_shader_serialize_variant(struct vk_device *vk_dev,
                                const struct panvk_shader_variant *shader,
                                struct blob *blob)
 {
-   blob_write_bytes(blob, &shader->info, sizeof(shader->info));
-   blob_write_bytes(blob, &shader->fau, sizeof(shader->fau));
-   blob_write_bytes(blob, &shader->gs, sizeof(shader->gs));
+   panvk_blob_write_sparse(blob, &shader->info, sizeof(shader->info));
+   panvk_blob_write_sparse(blob, &shader->fau, sizeof(shader->fau));
+   panvk_blob_write_sparse(blob, &shader->gs, sizeof(shader->gs));
 
    switch (shader->info.stage) {
    case MESA_SHADER_COMPUTE:
@@ -5712,10 +5797,10 @@ panvk_shader_serialize(struct vk_device *vk_dev,
    blob_write_uint8(blob, shader->num_variants);
 #if PAN_ARCH >= 10
    if (vk_shader->stage == MESA_SHADER_GEOMETRY)
-      blob_write_bytes(blob, &shader->gs_info, sizeof(shader->gs_info));
+      panvk_blob_write_sparse(blob, &shader->gs_info, sizeof(shader->gs_info));
    if (vk_shader->stage == MESA_SHADER_VERTEX || vk_shader->stage == MESA_SHADER_TESS_EVAL ||
        vk_shader->stage == MESA_SHADER_GEOMETRY)
-      blob_write_bytes(blob, &shader->xfb, sizeof(shader->xfb));
+      panvk_blob_write_sparse(blob, &shader->xfb, sizeof(shader->xfb));
 #endif
 
    shader_desc_info_serialize(blob, shader);

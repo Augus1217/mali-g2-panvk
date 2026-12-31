@@ -41,6 +41,7 @@
 #include "pan_samples.h"
 
 #include "util/bitscan.h"
+#include "util/os_time.h"
 #include "poly/geometry.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_format.h"
@@ -3834,6 +3835,31 @@ init_cs_builders(struct panvk_cmd_buffer *cmdbuf)
    }
 }
 
+#if PAN_ARCH == 15
+static void
+g2_queue_reset_stat(int mode, bool release, int64_t ns)
+{
+   static thread_local struct {
+      int mode;
+      unsigned count[2];
+      int64_t ns[2];
+   } stat;
+
+   if (stat.mode != mode) {
+      memset(&stat, 0, sizeof(stat));
+      stat.mode = mode;
+   }
+   stat.count[release]++;
+   stat.ns[release] += ns;
+   if (stat.count[0] + stat.count[1] == 512) {
+      mesa_log(MESA_LOG_INFO, "PanVKQueue",
+               "queue reset mode=%d plain=%u/%" PRId64 " release=%u/%" PRId64,
+               mode, stat.count[0], stat.ns[0], stat.count[1], stat.ns[1]);
+      memset(&stat, 0, sizeof(stat));
+   }
+}
+#endif
+
 static void
 panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
                    VkCommandBufferResetFlags flags)
@@ -3844,8 +3870,20 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
       container_of(vk_cmdbuf->pool, struct panvk_cmd_pool, vk);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
 
-   vk_command_buffer_reset(&cmdbuf->vk);
-
+#if PAN_ARCH == 15
+   const int mode = panvk_g2_live(PANVK_G2_LIVE_QUEUE_REUSE,
+                                  dev->g2_queue_reuse);
+   const bool reuse = flags == 0 && (mode == 1 || mode == 3);
+   const bool measure = (mode == 2 || mode == 3) && vk_cmdbuf->cmd_queue.ctx &&
+                        !vk_cmd_queue_is_empty(&vk_cmdbuf->cmd_queue);
+   const int64_t start = measure ? os_time_get_nano() : 0;
+   vk_command_buffer_reset_with_queue_reuse(vk_cmdbuf, reuse);
+   if (measure)
+      g2_queue_reset_stat(mode, flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT,
+                          os_time_get_nano() - start);
+#else
+   vk_command_buffer_reset(vk_cmdbuf);
+#endif
 
    panvk_pool_reset(&cmdbuf->cs_pool);
    panvk_pool_reset(&cmdbuf->desc_pool);

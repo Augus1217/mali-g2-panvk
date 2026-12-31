@@ -17,7 +17,7 @@ struct panvk_device;
  * streams while the application goes on. vkQueueSubmit waits for the rest, so nothing behind it
  * changes. For applications that record everything on one thread and are held back by it.
  *
- * PANVK_G2_RECORD_THREAD (debug.mesa.panvk.g2.record.thread), default 8.
+ * PANVK_G2_RECORD_THREAD (debug.mesa.panvk.g2.record.thread).
  *   0  nothing is touched
  *   1  commands are copied and executed on the same thread in vkEndCommandBuffer (test: what the
  *      copies cost, and whether late execution changes anything)
@@ -27,7 +27,7 @@ struct panvk_device;
  *      gives them back when the two would do with 60% of one core for 3 s, or when it has next to nothing to do
  *      (45% and 30% outside Android)
  */
-void panvk_g2_rec_init(struct panvk_device *dev);
+void panvk_g2_rec_init(struct panvk_device *dev, unsigned default_mode);
 void panvk_g2_rec_finish(struct panvk_device *dev);
 
 /* Whether primary command buffers of this device need a command queue. */

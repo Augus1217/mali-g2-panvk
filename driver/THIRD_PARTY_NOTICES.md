@@ -14,6 +14,10 @@ zlib 1.3.1 (Zlib), both linked into the driver, and Expat 2.5.0 (MIT), which is 
 notices for everything compiled into the driver are in `android/NOTICE.txt`, which the
 package includes.
 
+[Frayxel Android Vulkan](src/panfrost/vulkan/frayxel/SHADERS.md) includes GPU frame generation
+code and shaders by shiquc, distributed under the [MIT license](src/panfrost/vulkan/frayxel/LICENSE).
+The Android package carries the full notice in `NOTICE.txt`.
+
 ## Apache-2.0
 
 Text: `LICENSES/Apache-2.0.txt`

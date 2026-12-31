@@ -6239,7 +6239,7 @@ g2_indirect_fau_copy(struct cs_builder *b, const struct panvk_shader_variant *vs
 }
 #endif
 
-static void
+static bool
 launch_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
                      const struct panvk_draw_info *draw)
 {
@@ -6316,7 +6316,7 @@ launch_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
                                     draw->indirect.draw_count,
                                  sizeof(uint64_t)).gpu;
       if (!faus)
-         return;
+         return false;
 
       cs_move64_to(b, fau_src, cmdbuf->state.gfx.vs.push_uniforms);
       cs_move64_to(b, vs_fau_addr, faus);
@@ -6455,6 +6455,7 @@ launch_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
          }
       }
    }
+   return true;
 }
 
 #if PAN_ARCH == 15
@@ -7132,7 +7133,7 @@ g2_self_begin(struct panvk_cmd_buffer *cmdbuf, const VkRenderingInfo *info)
 /* PANVK_G2_PASS_MERGE, before anything of a draw is recorded in a pass that goes on with the ones
  * before: does it need their fragment job done? */
 static void
-g2_pm_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader *fs, uint64_t bytes)
+g2_pm_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader *fs)
 {
    __typeof__(cmdbuf->state.g2_pm) *pm = &cmdbuf->state.g2_pm;
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
@@ -7169,7 +7170,6 @@ g2_pm_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader *fs, uint6
 
    if (why >= 0)
       panvk_per_arch(g2_pm_split)(cmdbuf, why, why != PANVK_G2_PM_QUERY && why != PANVK_G2_PM_PV);
-   pm->bytes += bytes;
 }
 
 /* PANVK_G2_MERGE_MB: how much of the tiler heap passes that share a fragment job may fill, see
@@ -7191,7 +7191,16 @@ g2_pm_heap_bytes(const struct panvk_shader_variant *vs, bool has_fs,
 
    if (!debug_get_option_g2_merge_mb())
       return verts;
-   return verts * (32 + g2_vary_size(vs, has_fs));
+
+   const uint64_t stride = 32ull + g2_vary_size(vs, has_fs);
+   return verts > UINT64_MAX / stride ? UINT64_MAX : verts * stride;
+}
+
+static void
+g2_pm_charge(struct panvk_cmd_buffer *cmdbuf, uint64_t bytes)
+{
+   uint64_t *total = &cmdbuf->state.g2_pm.bytes;
+   *total += MIN2(bytes, UINT64_MAX - *total);
 }
 #endif
 
@@ -7312,15 +7321,11 @@ panvk_cmd_draw_one(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
       }
    }
 
-   {
-      const struct panvk_shader *fs = get_fs(cmdbuf);
-      const uint64_t bytes = g2_pm_heap_bytes(vs, fs != NULL, &draw);
+   if (unlikely(cmdbuf->state.g2_pm.cont))
+      g2_pm_draw(cmdbuf, get_fs(cmdbuf));
 
-      if (unlikely(cmdbuf->state.g2_pm.cont))
-         g2_pm_draw(cmdbuf, fs, bytes);
-      else
-         cmdbuf->state.g2_pm.bytes += bytes;
-   }
+   const uint64_t pm_bytes = unlikely(cmdbuf->state.g2_pm.known)
+                                ? g2_pm_heap_bytes(vs, get_fs(cmdbuf) != NULL, &draw) : 0;
    {
       /* A wait on the fragment subqueue a barrier deferred has to be emitted
        * before vertex work that could see fragment output: textures or
@@ -7471,7 +7476,8 @@ panvk_cmd_draw_one(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
    update_prims_generated_query(cmdbuf, &draw);
 
    if (draw.indirect.buffer_dev_addr) {
-      launch_indirect_draw(cmdbuf, &draw);
+      if (!launch_indirect_draw(cmdbuf, &draw))
+         goto done;
 
       /* The per-draw loop leaves VERTEX_FAU and VERTEX_SRT past the last per-draw copy, and
        * those copies hold the indirect draws' parameters, not the zero bases recorded for
@@ -7486,6 +7492,12 @@ panvk_cmd_draw_one(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
       launch_draw(cmdbuf, &draw);
    }
 
+#if PAN_ARCH == 15
+   if (unlikely(pm_bytes))
+      g2_pm_charge(cmdbuf, pm_bytes);
+#endif
+
+done:
    if (unlikely(gs))
       panvk_poly_done(cmdbuf);
 }
@@ -8330,7 +8342,7 @@ set_run_fullscreen_tiler_flags(struct cs_builder *b, uint32_t layer_index,
 
 /* If layer_count is 0, then reads the layer count dynamically from the
  * subqueue context and clears all layers. */
-static void
+static bool
 cmd_run_fullscreen(struct panvk_cmd_buffer *cmdbuf, uint64_t dcd,
                    bool ignore_scissor, uint32_t base_layer,
                    uint32_t layer_count)
@@ -8343,7 +8355,7 @@ cmd_run_fullscreen(struct panvk_cmd_buffer *cmdbuf, uint64_t dcd,
    if (!inherits_render_ctx(cmdbuf)) {
       VkResult result = get_render_ctx(cmdbuf);
       if (result != VK_SUCCESS)
-         return;
+         return false;
    }
 
    struct cs_index draw_ptr = cs_scratch_reg64(b, 0);
@@ -8574,6 +8586,7 @@ cmd_run_fullscreen(struct panvk_cmd_buffer *cmdbuf, uint64_t dcd,
       if (ignore_scissor)
          cs_move_reg64(b, cs_sr_reg64(b, IDVS, SCISSOR_BOX), scissor_tmp);
    }
+   return true;
 }
 
 void
@@ -9932,8 +9945,7 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
       depth_write_enable && !(fs && fs->info.fs.writes_depth);
 #if PAN_ARCH == 15
    if (unlikely(cmdbuf->state.g2_pm.cont))
-      g2_pm_draw(cmdbuf, fs ? cmdbuf->state.gfx.fs.shader : NULL,
-                 debug_get_option_g2_merge_mb() ? 4096 : 4);
+      g2_pm_draw(cmdbuf, fs ? cmdbuf->state.gfx.fs.shader : NULL);
    const unsigned track = panvk_per_arch(g2_vt_track)();
    if (track & 2) {
       const struct panvk_shader *track_fs = fs ? cmdbuf->state.gfx.fs.shader : NULL;
@@ -10060,10 +10072,17 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
       packed_dcd->opaque[1] = dcd_flags.flags_1.opaque[0];
       packed_dcd->opaque[5] = dcd_flags.flags_2.opaque[0];
 
+      bool emitted = false;
       panvk_cond_render(cmdbuf, b) {
          emit_scissor_box(cmdbuf, rect);
-         cmd_run_fullscreen(cmdbuf, dcd.gpu, false, rect.layer, layer_count);
+         emitted = cmd_run_fullscreen(cmdbuf, dcd.gpu, false, rect.layer, layer_count);
       }
+      if (!emitted)
+         return;
+#if PAN_ARCH == 15
+      if (unlikely(cmdbuf->state.g2_pm.known))
+         g2_pm_charge(cmdbuf, debug_get_option_g2_merge_mb() ? 4096 : 4);
+#endif
    }
 }
 

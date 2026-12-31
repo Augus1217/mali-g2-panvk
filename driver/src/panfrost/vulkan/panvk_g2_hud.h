@@ -2,7 +2,7 @@
  * Copyright 2026 mali-g2-project
  * SPDX-License-Identifier: MIT
  *
- * The performance overlay that frame generation's present hook (panvk_g2_framegen.c) puts on every presented image: a
+ * The performance overlay that panvk_g2_framegen.c puts on every presented image: a
  * box of text in a corner, drawn on the CPU into a host buffer and copied into the swapchain image. Only the box is
  * touched.
  *

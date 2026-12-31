@@ -45,6 +45,7 @@
 #include "panvk_bc_emu.h"
 #include "panvk_device.h"
 #include "panvk_entrypoints.h"
+#include "panvk_g2_framegen.h"
 #include "panvk_image.h"
 #include "panvk_instance.h"
 #include "panvk_physical_device.h"
@@ -1170,6 +1171,11 @@ panvk_CreateDevice(VkPhysicalDevice physicalDevice,
    panvk_arch_dispatch_ret(arch, create_device, result, physical_device,
                            pCreateInfo, pAllocator, pDevice);
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   if (result == VK_SUCCESS)
+      panvk_g2_framegen_device_created(*pDevice);
+#endif
+
    return result;
 }
 
@@ -1177,6 +1183,9 @@ VKAPI_ATTR void VKAPI_CALL
 panvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(panvk_device, device, _device);
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   panvk_g2_framegen_device_destroyed(_device);
+#endif
    struct panvk_physical_device *physical_device =
       to_panvk_physical_device(device->vk.physical);
    unsigned arch = pan_arch(physical_device->kmod.dev->props.gpu_id);

@@ -171,6 +171,24 @@ struct vk_cmd_queue_entry {
 % endfor
 
 void vk_free_queue(struct vk_cmd_queue *queue);
+void vk_cmd_queue_reset_reuse(struct vk_cmd_queue *queue);
+
+static inline void
+vk_cmd_queue_init_lists(struct vk_cmd_queue *queue)
+{
+   list_inithead(&queue->cmds);
+   util_dynarray_init(&queue->pipeline_layouts, NULL);
+   util_dynarray_init(&queue->update_templates, NULL);
+   util_dynarray_init(&queue->set_layouts, NULL);
+   memset(queue->held, 0, sizeof(queue->held));
+}
+
+static inline bool
+vk_cmd_queue_is_empty(const struct vk_cmd_queue *queue)
+{
+   return list_is_empty(&queue->cmds) && !queue->pipeline_layouts.size &&
+          !queue->update_templates.size && !queue->set_layouts.size;
+}
 
 static inline void
 vk_cmd_queue_init(struct vk_cmd_queue *queue)
@@ -179,11 +197,7 @@ vk_cmd_queue_init(struct vk_cmd_queue *queue)
       .min_buffer_size = 64 * 1024
    };
    queue->ctx = linear_context_with_opts(NULL, &opts);
-   list_inithead(&queue->cmds);
-   util_dynarray_init(&queue->pipeline_layouts, NULL);
-   util_dynarray_init(&queue->update_templates, NULL);
-   util_dynarray_init(&queue->set_layouts, NULL);
-   memset(queue->held, 0, sizeof(queue->held));
+   vk_cmd_queue_init_lists(queue);
 }
 
 static inline void
@@ -192,8 +206,7 @@ vk_cmd_queue_reset(struct vk_cmd_queue *queue)
    /* A driver may give a command buffer a queue for the case that it is needed: as long as nothing is put in, giving the
     * memory back and getting it again for every recording is only work.
     */
-   if (list_is_empty(&queue->cmds) && !queue->pipeline_layouts.size &&
-       !queue->update_templates.size && !queue->set_layouts.size)
+   if (vk_cmd_queue_is_empty(queue))
       return;
 
    vk_free_queue(queue);
@@ -474,8 +487,8 @@ ${get_params_copy(c, types)}}
 
 % endfor
 
-void
-vk_free_queue(struct vk_cmd_queue *queue)
+static void
+vk_cmd_queue_release_objects(struct vk_cmd_queue *queue)
 {
    struct vk_command_buffer *cmd_buffer =
       container_of(queue, struct vk_command_buffer, cmd_queue);
@@ -489,7 +502,29 @@ vk_free_queue(struct vk_cmd_queue *queue)
    util_dynarray_foreach(&queue->set_layouts, void*, layout)
       vk_descriptor_set_layout_unref(cmd_buffer->base.device, *layout);
    util_dynarray_fini(&queue->set_layouts);
+}
+
+void
+vk_free_queue(struct vk_cmd_queue *queue)
+{
+   vk_cmd_queue_release_objects(queue);
    linear_free_context(queue->ctx);
+}
+
+void
+vk_cmd_queue_reset_reuse(struct vk_cmd_queue *queue)
+{
+   if (vk_cmd_queue_is_empty(queue))
+      return;
+
+   if (!queue->ctx) {
+      vk_cmd_queue_reset(queue);
+      return;
+   }
+
+   vk_cmd_queue_release_objects(queue);
+   linear_reset_context(queue->ctx);
+   vk_cmd_queue_init_lists(queue);
 }
 
 static void

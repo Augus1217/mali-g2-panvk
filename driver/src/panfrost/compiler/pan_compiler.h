@@ -48,6 +48,7 @@ unsigned pan_g2_bda_push(void);
  * writes read from the descriptor become FAU words the CPU fills (no command stream copy).
  * Bits 6 and 7: indexed vec4 vertex and vec3 fragment loads, respectively. */
 unsigned pan_g2_ubo_push(void);
+bool pan_g2_guarded_ssbo_vec2(void);
 /* PANVK_G2_PROMO_IMM (default 8): 64-bit FAU slots panvk's promotions leave to the
  * compiler's promoted immediates. In here so that it enters the cache key. */
 unsigned pan_g2_promo_imm(void);

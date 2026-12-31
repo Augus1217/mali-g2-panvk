@@ -83,10 +83,12 @@ panvk_kmod_free(const struct pan_kmod_allocator *allocator, void *data)
 static void
 panvk_device_init_mempools(struct panvk_device *dev)
 {
+   /* An image view, a query pool or a shader keeps its whole block. 64 KiB: with 16 a game with
+    * 30000 views had 6000 memory mappings for them, and a process may have 65530. */
    struct panvk_pool_properties rw_pool_props = {
       .create_flags =
          panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_WB_MMAP),
-      .slab_size = 16 * 1024,
+      .slab_size = 64 * 1024,
       .label = "Device RW cached memory pool",
       .owns_bos = false,
       .needs_locking = true,
@@ -98,7 +100,7 @@ panvk_device_init_mempools(struct panvk_device *dev)
    struct panvk_pool_properties rw_nc_pool_props = {
       .create_flags =
          panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_GPU_UNCACHED),
-      .slab_size = 16 * 1024,
+      .slab_size = 64 * 1024,
       .label = "Device RW uncached memory pool",
       .owns_bos = false,
       .needs_locking = true,
@@ -110,7 +112,7 @@ panvk_device_init_mempools(struct panvk_device *dev)
    struct panvk_pool_properties exec_pool_props = {
       .create_flags = panvk_device_adjust_bo_flags(
          dev, PAN_KMOD_BO_FLAG_EXECUTABLE | PAN_KMOD_BO_FLAG_WB_MMAP),
-      .slab_size = 16 * 1024,
+      .slab_size = 64 * 1024,
       .label = "Device executable memory pool (shaders)",
       .owns_bos = false,
       .needs_locking = true,
@@ -261,10 +263,12 @@ panvk_meta_init(struct panvk_device *device)
 
    /* Assume a maximum of 1024 bytes per worgroup and choose the workgroup size
     * accordingly. */
+   const uint32_t max_wg_size =
+      to_panvk_physical_device(device->vk.physical)->kmod.dev->props.tuned_threads_per_wg ?:
+      pdev->properties.maxComputeWorkGroupSize[0];
    for (uint32_t i = 0;
         i < ARRAY_SIZE(device->meta.buffer_access.optimal_wg_size); i++) {
-      device->meta.buffer_access.optimal_wg_size[i] =
-         MIN2(1024 >> i, pdev->properties.maxComputeWorkGroupSize[0]);
+      device->meta.buffer_access.optimal_wg_size[i] = MIN2(1024 >> i, max_wg_size);
    }
 
    return VK_SUCCESS;
@@ -890,7 +894,13 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
    panvk_per_arch(device_init_pprof)(device);
 #endif
    if (PAN_ARCH == 15) {
-      panvk_g2_rec_init(device);
+      const struct vk_app_info *app = &instance->vk.app_info;
+      const bool s2arm = DETECT_OS_ANDROID && app->engine_name && app->app_name &&
+                         !strcmp(app->engine_name, "s2a") &&
+                         !strcmp(app->app_name, "s2a-direct-vk");
+      device->g2_queue_reuse =
+         debug_get_bool_option("PANVK_G2_QUEUE_REUSE", s2arm);
+      panvk_g2_rec_init(device, s2arm ? 0 : 8);
       device->desc_order = calloc(1, sizeof(*device->desc_order));
       panvk_g2_pgo_init();
    }

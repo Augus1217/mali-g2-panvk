@@ -12,7 +12,7 @@ The driver reads settings when a game starts, so restart the game after a change
 | `PANVK_G2_HUD` | `0` (default), `1`, `2` | Overlay: `1` frame rate, `2` also frame times. |
 | `PANVK_G2_HUD_POS` | `0` to `3` | Top left (default), top right, bottom left, bottom right. |
 | `PANVK_G2_HUD_SIZE` | `1` to `4`, default `2` | Overlay size. |
-| `PANVK_G2_FRAMEGEN` | `0`, `3` | Frame generation: `3` puts a generated frame between two of the game's. On by default in TOTKDroid only. |
+| `PANVK_G2_FRAMEGEN` | `0`, `3`, `6` | Frame generation: `3` puts a generated frame between two of the game's, `6` does it with Frayxel 2× (Android apps). On by default in TOTKDroid only. |
 
 O3 Driver Assistant can set these too.
 

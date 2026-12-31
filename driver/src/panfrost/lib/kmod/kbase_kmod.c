@@ -23,8 +23,11 @@
  * agree on the shape that matters, so this backend mirrors panfrost_kmod's structure closely.
  */
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
@@ -33,6 +36,7 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <unwind.h>
 
 #include <pthread.h>
 #include <time.h>
@@ -419,6 +423,16 @@ kbase_kmod_query_props(int fd, struct pan_kmod_dev_props *props)
       props->afbc_features = 0;
    }
 
+   /* The Mali-G2 kernel reports a 256-thread workgroup limit, but the GPU runs 1024-thread
+    * workgroups with shared memory and barriers (the vendor driver exposes 1024), and 81920
+    * registers per core leave 80 per thread at 1024, above the 64 a shader can use. S2Arm drops
+    * programs above the limit. Dispatches stay split as for the reported value. */
+   if (PAN_ARCH_MAJOR(props->gpu_id) >= 15 && props->max_threads_per_core >= 2048 &&
+       props->max_threads_per_wg < 1024) {
+      props->tuned_threads_per_wg = props->max_threads_per_wg;
+      props->max_threads_per_wg = 1024;
+   }
+
    /* Matching panfrost_kmod: Mali MMUs take 4K and 2M pages. Coherency is left off
     * because nothing observed says this SoC is IO-coherent, and claiming it would
     * silently drop cache maintenance. */
@@ -720,6 +734,58 @@ kbase_drop_cookie(struct pan_kmod_dev *dev, uint64_t cookie)
       mesa_loge("kbase: MEM_FREE of the cookie 0x%" PRIx64 " failed (err=%d)", cookie, errno);
 }
 
+static _Unwind_Reason_Code
+kbase_report_frame(struct _Unwind_Context *ctx, void *data)
+{
+   unsigned *n = data;
+   const uintptr_t pc = _Unwind_GetIP(ctx);
+   Dl_info info;
+
+   if (pc && dladdr((void *)pc, &info) && info.dli_fname) {
+      const char *name = strrchr(info.dli_fname, '/');
+      mesa_loge("kbase:   #%u 0x%" PRIxPTR " %s", *n, pc - (uintptr_t)info.dli_fbase,
+                name ? name + 1 : info.dli_fname);
+   }
+   return ++*n < 24 ? _URC_NO_REASON : _URC_END_OF_STACK;
+}
+
+/* Once, when a mapping fails: usually the process has all the mappings it may have (65530), and
+ * by the time anybody looks they are gone again. Says what they are and who asked for one more. */
+static void
+kbase_report_mappings(void)
+{
+   static int done;
+   if (p_atomic_xchg(&done, 1))
+      return;
+
+   /* GPU mappings by size (4 KiB, 16, 64, 256, 1 MiB, more), then everything else. */
+   unsigned gpu[6] = {0}, total = 0, anon = 0, file = 0;
+   char line[512];
+   FILE *f = fopen("/proc/self/maps", "re");
+   if (!f)
+      return;
+   while (fgets(line, sizeof(line), f)) {
+      uint64_t start, end;
+      if (sscanf(line, "%" SCNx64 "-%" SCNx64, &start, &end) != 2)
+         continue;
+      total++;
+      if (strstr(line, "/dev/mali")) {
+         const uint64_t kib = (end - start) >> 10;
+         gpu[kib <= 4 ? 0 : kib <= 16 ? 1 : kib <= 64 ? 2 : kib <= 256 ? 3 : kib <= 1024 ? 4 : 5]++;
+      } else if (strchr(line, '/')) {
+         file++;
+      } else {
+         anon++;
+      }
+   }
+   fclose(f);
+   mesa_loge("kbase: %u mappings: GPU %u up to 4 KiB, %u to 16, %u to 64, %u to 256, %u to 1024, "
+             "%u larger; %u without a file, %u of files. Asked for by:",
+             total, gpu[0], gpu[1], gpu[2], gpu[3], gpu[4], gpu[5], anon, file);
+   unsigned n = 0;
+   _Unwind_Backtrace(kbase_report_frame, &n);
+}
+
 static struct pan_kmod_bo *
 kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, uint64_t size,
                     uint32_t flags)
@@ -817,6 +883,7 @@ allocated:
       if (anchor == MAP_FAILED) {
          mesa_loge("kbase: could not map the anchor for cookie 0x%" PRIx64 " (err=%d)",
                    (uint64_t)req.out.gpu_va, errno);
+         kbase_report_mappings();
          kbase_drop_cookie(dev, req.out.gpu_va);
          pan_kmod_dev_free(dev, bo);
          return NULL;
@@ -891,7 +958,26 @@ kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr)
    if (kbase_bo->dmabuf >= 0)
       return os_mmap(host_addr, bo->size, prot, flags, kbase_bo->dmabuf, 0);
 
-   return os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, (off_t)kbase_bo->gpu_va);
+   void *host = os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, (off_t)kbase_bo->gpu_va);
+   if (host == MAP_FAILED) {
+      const int err = errno;
+      kbase_report_mappings();
+      errno = err;
+   }
+   return host;
+}
+
+/* The view of the BO that the process has anyway, NULL when it has none the CPU may use. It lives as
+ * long as the BO and must not be unmapped. A process may have 65530 mappings, and a game with tens
+ * of thousands of small objects gets near that: driver memory needs no second view. */
+void *
+pan_kmod_kbase_bo_host(const struct pan_kmod_bo *bo)
+{
+   if (!pan_kmod_dev_is_kbase(bo->dev) || (bo->flags & PAN_KMOD_BO_FLAG_NO_MMAP))
+      return NULL;
+
+   const struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
+   return kbase_bo->user_pages || kbase_bo->dmabuf >= 0 ? NULL : kbase_bo->anchor;
 }
 
 static int

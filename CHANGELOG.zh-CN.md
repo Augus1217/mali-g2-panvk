@@ -2,6 +2,21 @@
 
 [English](CHANGELOG.md)
 
+## [0.1.0-preview.5](../../releases/tag/v0.1.0-preview.5) - 2026-12-30
+
+- Android 应用新增补帧模式 Frayxel 2×，来自 [shiquc](https://github.com/shiquc/Frayxel-Frame-Generation)。
+- 自带 Vulkan 加载器的应用（如 S2Arm）里也有性能浮层和补帧。
+- S2Arm：默认打开几何着色器、曲面细分和 transform feedback。
+- 修正同时编译很多大着色器时应用退出的问题。
+- 超长着色器的编译时间减少约一半。
+- 管线缓存更小，读取更快。
+- 计算工作组最多支持 1024 个线程。
+
+## O3 驱动助手 0.13 - 2026-12-30
+
+- 补帧设置里可选 Frayxel 2×。
+- 装了 DroidDeck 时，也下载其他 Android 应用用的 ZIP。
+
 ## [0.1.0-o1-experimental.2](../../releases/tag/v0.1.0-o1-experimental.2) - 2026-12-29
 
 - 玄戒 O1：修正小米平板 7S Pro 上驱动启动失败。

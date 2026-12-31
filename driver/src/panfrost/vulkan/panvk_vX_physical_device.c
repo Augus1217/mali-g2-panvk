@@ -50,11 +50,22 @@ panvk_g2_msrtss(void)
    return PAN_ARCH != 15 || debug_get_bool_option("PANVK_G2_MSRTSS", DETECT_OS_ANDROID);
 }
 
-/* Transform feedback of the CSF architectures (csf/panvk_poly_draw.h), on v15 and not on Android. */
+/* Whether geometry and tessellation shaders and transform feedback are there by default. Android keeps the
+ * features its applications were tested with. S2Arm draws nothing with a program that has a geometry stage
+ * when the feature is missing, and gives the user no way to set an option of the driver. */
 static bool
-panvk_poly_xfb(void)
+panvk_poly_default(const struct panvk_instance *instance)
 {
-   return PAN_ARCH == 15 && debug_get_bool_option("PANVK_G2_XFB", !DETECT_OS_ANDROID);
+   const char *engine = instance->vk.app_info.engine_name;
+
+   return !DETECT_OS_ANDROID || (engine && (!strcmp(engine, "s2a") || !strcmp(engine, "S2Arm")));
+}
+
+/* Transform feedback of the CSF architectures (csf/panvk_poly_draw.h), on v15. */
+static bool
+panvk_poly_xfb(const struct panvk_instance *instance)
+{
+   return PAN_ARCH == 15 && debug_get_bool_option("PANVK_G2_XFB", panvk_poly_default(instance));
 }
 
 void
@@ -259,7 +270,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_texture_compression_astc_hdr = true,
       .EXT_tooling_info = true,
       /* Job manager: captured from the geometry shader emulation (panvk_nir_lower_gs.c). */
-      .EXT_transform_feedback = PAN_ARCH < 10 || panvk_poly_xfb(),
+      .EXT_transform_feedback = PAN_ARCH < 10 || panvk_poly_xfb(instance),
       .EXT_vertex_attribute_divisor = true,
       .EXT_vertex_input_dynamic_state = true,
       .EXT_ycbcr_2plane_444_formats = PAN_ARCH >= 10,
@@ -334,20 +345,20 @@ has_texture_compression_bc(const struct panvk_physical_device *physical_device)
 }
 
 /* Geometry shaders of the CSF architectures (csf/panvk_poly_draw.h). v13 was only checked without
- * hardware. Android keeps the features its applications were tested with. */
+ * hardware. */
 static bool
-panvk_poly_gs(void)
+panvk_poly_gs(const struct panvk_instance *instance)
 {
    return (PAN_ARCH == 13 || PAN_ARCH == 15) &&
-          debug_get_bool_option("PANVK_G2_GS", !DETECT_OS_ANDROID);
+          debug_get_bool_option("PANVK_G2_GS", panvk_poly_default(instance));
 }
 
 /* Tessellation shaders of the CSF architectures, in the same place. */
 static bool
-panvk_poly_tess(void)
+panvk_poly_tess(const struct panvk_instance *instance)
 {
    return (PAN_ARCH == 13 || PAN_ARCH == 15) &&
-          debug_get_bool_option("PANVK_G2_TESS", !DETECT_OS_ANDROID);
+          debug_get_bool_option("PANVK_G2_TESS", panvk_poly_default(instance));
 }
 
 void
@@ -375,8 +386,8 @@ panvk_per_arch(get_physical_device_features)(
        * supported_features -- so with it false the geometry shader is never handed to
        * cmd_bind_shaders at all and the whole emulation is dead code. (The assert that would
        * have caught it is compiled out in a release build.) */
-      .geometryShader = PAN_ARCH < 10 || panvk_poly_gs(),
-      .tessellationShader = PAN_ARCH < 9 || panvk_poly_tess(),
+      .geometryShader = PAN_ARCH < 10 || panvk_poly_gs(instance),
+      .tessellationShader = PAN_ARCH < 9 || panvk_poly_tess(instance),
       .sampleRateShading = true,
       .dualSrcBlend = true,
       .logicOp = true,
@@ -410,7 +421,7 @@ panvk_per_arch(get_physical_device_features)(
          (PAN_ARCH >= 13 && instance->drirc.misc.enable_vertex_pipeline_stores_atomics) ||
          instance->drirc.misc.force_enable_shader_atomics,
       .fragmentStoresAndAtomics = true,
-      .shaderTessellationAndGeometryPointSize = panvk_poly_gs() || panvk_poly_tess(),
+      .shaderTessellationAndGeometryPointSize = panvk_poly_gs(instance) || panvk_poly_tess(instance),
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
       .shaderStorageImageMultisample = false,
@@ -687,8 +698,8 @@ panvk_per_arch(get_physical_device_features)(
       .minLod = true,
 
       /* VK_EXT_transform_feedback */
-      .transformFeedback = PAN_ARCH < 10 || panvk_poly_xfb(),
-      .geometryStreams = PAN_ARCH < 9 || panvk_poly_xfb(),
+      .transformFeedback = PAN_ARCH < 10 || panvk_poly_xfb(instance),
+      .geometryStreams = PAN_ARCH < 9 || panvk_poly_xfb(instance),
 
       /* VK_EXT_primitive_topology_list_restart */
       .primitiveTopologyListRestart = true,
@@ -1010,22 +1021,22 @@ panvk_per_arch(get_physical_device_properties)(
       /* 32 vec4 varyings. */
       .maxVertexOutputComponents = 128,
       /* v6/v7 emulate tessellation (panvk_nir_lower_gs.c); their limits are the spec minimums. */
-      .maxTessellationGenerationLevel = PAN_ARCH < 9 || panvk_poly_tess() ? 64 : 0,
-      .maxTessellationPatchSize = PAN_ARCH < 9 || panvk_poly_tess() ? 32 : 0,
-      .maxTessellationControlPerVertexInputComponents = PAN_ARCH < 9 ? 64 : panvk_poly_tess() ? 128 : 0,
-      .maxTessellationControlPerVertexOutputComponents = PAN_ARCH < 9 ? 64 : panvk_poly_tess() ? 128 : 0,
-      .maxTessellationControlPerPatchOutputComponents = PAN_ARCH < 9 || panvk_poly_tess() ? 120 : 0,
-      .maxTessellationControlTotalOutputComponents = PAN_ARCH < 9 ? 2048 : panvk_poly_tess() ? 4096 : 0,
-      .maxTessellationEvaluationInputComponents = PAN_ARCH < 9 ? 64 : panvk_poly_tess() ? 128 : 0,
-      .maxTessellationEvaluationOutputComponents = PAN_ARCH < 9 ? 64 : panvk_poly_tess() ? 128 : 0,
+      .maxTessellationGenerationLevel = PAN_ARCH < 9 || panvk_poly_tess(instance) ? 64 : 0,
+      .maxTessellationPatchSize = PAN_ARCH < 9 || panvk_poly_tess(instance) ? 32 : 0,
+      .maxTessellationControlPerVertexInputComponents = PAN_ARCH < 9 ? 64 : panvk_poly_tess(instance) ? 128 : 0,
+      .maxTessellationControlPerVertexOutputComponents = PAN_ARCH < 9 ? 64 : panvk_poly_tess(instance) ? 128 : 0,
+      .maxTessellationControlPerPatchOutputComponents = PAN_ARCH < 9 || panvk_poly_tess(instance) ? 120 : 0,
+      .maxTessellationControlTotalOutputComponents = PAN_ARCH < 9 ? 2048 : panvk_poly_tess(instance) ? 4096 : 0,
+      .maxTessellationEvaluationInputComponents = PAN_ARCH < 9 ? 64 : panvk_poly_tess(instance) ? 128 : 0,
+      .maxTessellationEvaluationOutputComponents = PAN_ARCH < 9 ? 64 : panvk_poly_tess(instance) ? 128 : 0,
       /* Matching what the vendor driver reports on the same chip, except invocations: the
        * emulation runs a geometry shader once per input primitive, not N times. */
       /* One emulation invocation per (primitive, gl_InvocationID); 32 is the spec minimum. */
-      .maxGeometryShaderInvocations = PAN_ARCH < 10 || panvk_poly_gs() ? 32 : 0,
-      .maxGeometryInputComponents = PAN_ARCH < 10 ? 64 : panvk_poly_gs() ? 128 : 0,
-      .maxGeometryOutputComponents = PAN_ARCH < 10 || panvk_poly_gs() ? 128 : 0,
-      .maxGeometryOutputVertices = PAN_ARCH < 10 ? 256 : panvk_poly_gs() ? 1024 : 0,
-      .maxGeometryTotalOutputComponents = PAN_ARCH < 10 || panvk_poly_gs() ? 1024 : 0,
+      .maxGeometryShaderInvocations = PAN_ARCH < 10 || panvk_poly_gs(instance) ? 32 : 0,
+      .maxGeometryInputComponents = PAN_ARCH < 10 ? 64 : panvk_poly_gs(instance) ? 128 : 0,
+      .maxGeometryOutputComponents = PAN_ARCH < 10 || panvk_poly_gs(instance) ? 128 : 0,
+      .maxGeometryOutputVertices = PAN_ARCH < 10 ? 256 : panvk_poly_gs(instance) ? 1024 : 0,
+      .maxGeometryTotalOutputComponents = PAN_ARCH < 10 || panvk_poly_gs(instance) ? 1024 : 0,
       /* 32 vec4 varyings. */
       .maxFragmentInputComponents = 128,
       /* 8 render targets. */
@@ -1398,16 +1409,16 @@ panvk_per_arch(get_physical_device_properties)(
 
       /* VK_EXT_transform_feedback. The data sizes are the staging record,
        * PANVK_XFB_MAX_RECORD_DWORDS dwords per vertex. */
-      .maxTransformFeedbackStreams = PAN_ARCH < 9 || panvk_poly_xfb() ? 4 : 1,
+      .maxTransformFeedbackStreams = PAN_ARCH < 9 || panvk_poly_xfb(instance) ? 4 : 1,
       .maxTransformFeedbackBuffers = 4,
       .maxTransformFeedbackBufferSize = UINT32_MAX,
       .maxTransformFeedbackStreamDataSize = PANVK_XFB_MAX_RECORD_DWORDS * 4,
       .maxTransformFeedbackBufferDataSize = PANVK_XFB_MAX_RECORD_DWORDS * 4,
       .maxTransformFeedbackBufferDataStride = 2048,
-      .transformFeedbackQueries = panvk_poly_xfb(),
+      .transformFeedbackQueries = panvk_poly_xfb(instance),
       .transformFeedbackStreamsLinesTriangles = false,
       .transformFeedbackRasterizationStreamSelect = false,
-      .transformFeedbackDraw = panvk_poly_xfb(),
+      .transformFeedbackDraw = panvk_poly_xfb(instance),
 
       /* VK_EXT_shader_tile_image */
       .shaderTileImageCoherentReadAccelerated = PAN_ARCH >= 9,

@@ -1158,6 +1158,28 @@ linear_zalloc_child(linear_ctx *ctx, unsigned size)
 }
 
 void
+linear_reset_context(linear_ctx *ctx)
+{
+   if (unlikely(!ctx))
+      return;
+
+   assert(ctx->magic == LMAGIC_CONTEXT);
+
+   ralloc_header *info = get_header(ctx);
+   while (info->child)
+      ralloc_free(PTR_FROM_HEADER(info->child));
+
+   ctx->offset = 0;
+   ctx->size = ctx->min_buffer_size;
+   ctx->latest = (char *)&ctx[1] + get_node_canary_size();
+#ifndef NDEBUG
+   linear_node_canary *canary = get_node_canary(ctx->latest);
+   canary->magic = LMAGIC_NODE;
+   canary->offset = 0;
+#endif
+}
+
+void
 linear_free_context(linear_ctx *ctx)
 {
    if (unlikely(!ctx))

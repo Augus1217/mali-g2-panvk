@@ -260,6 +260,10 @@ void
 vk_command_buffer_reset(struct vk_command_buffer *command_buffer);
 
 void
+vk_command_buffer_reset_with_queue_reuse(struct vk_command_buffer *command_buffer,
+                                         bool reuse);
+
+void
 vk_command_buffer_recycle(struct vk_command_buffer *command_buffer);
 
 void

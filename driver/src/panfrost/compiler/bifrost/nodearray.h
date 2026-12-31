@@ -49,6 +49,23 @@ typedef struct {
    unsigned sparse_capacity;
 } nodearray;
 
+/* Where dense arrays come from. All of them have the same length, and a big
+ * shader has thousands of tens of kilobytes each: one by one, malloc would map
+ * every one of them separately, and a process only gets so many mappings. */
+#define NODEARRAY_POOL_CHUNK (4u << 20)
+
+typedef struct {
+   void **chunks;
+   unsigned chunk_count, chunk_capacity;
+
+   /* What is left of the last chunk */
+   uint8_t *next;
+   size_t left;
+
+   /* Dense arrays given back, linked through their first bytes */
+   void *unused;
+} nodearray_pool;
+
 /* Align sizes to 16-bytes for SIMD purposes */
 #define NODEARRAY_DENSE_ALIGN(x) ALIGN_POT(x, 16)
 
@@ -76,10 +93,59 @@ nodearray_init(nodearray *a)
    memset(a, 0, sizeof(nodearray));
 }
 
-static inline void
-nodearray_reset(nodearray *a)
+static inline nodearray_value *
+nodearray_pool_alloc(nodearray_pool *pool, unsigned max)
 {
-   free(a->sparse);
+   const size_t size = NODEARRAY_DENSE_ALIGN((size_t)max) * sizeof(nodearray_value);
+
+   if (pool->unused) {
+      void *dense = pool->unused;
+      memcpy(&pool->unused, dense, sizeof(void *));
+      memset(dense, 0, size);
+      return (nodearray_value *)dense;
+   }
+
+   if (pool->left < size) {
+      const size_t chunk = MAX2(size, MIN2(size * 64, NODEARRAY_POOL_CHUNK));
+
+      if (pool->chunk_count == pool->chunk_capacity) {
+         pool->chunk_capacity = MAX2(pool->chunk_capacity * 2, 16);
+         pool->chunks = (void **)realloc(pool->chunks,
+                                         pool->chunk_capacity * sizeof(void *));
+      }
+
+      pool->next = (uint8_t *)calloc(1, chunk);
+      pool->left = chunk;
+      pool->chunks[pool->chunk_count++] = pool->next;
+   }
+
+   nodearray_value *dense = (nodearray_value *)pool->next;
+   pool->next += size;
+   pool->left -= size;
+   return dense;
+}
+
+/* Dense arrays from the pool are gone after this */
+static inline void
+nodearray_pool_fini(nodearray_pool *pool)
+{
+   for (unsigned i = 0; i < pool->chunk_count; ++i)
+      free(pool->chunks[i]);
+
+   free(pool->chunks);
+   memset(pool, 0, sizeof(*pool));
+}
+
+static inline void
+nodearray_reset(nodearray_pool *pool, nodearray *a)
+{
+   if (nodearray_is_sparse(a)) {
+      free(a->sparse);
+   } else {
+      memcpy(a->dense, &pool->unused, sizeof(void *));
+      pool->unused = a->dense;
+   }
+
    nodearray_init(a);
 }
 
@@ -104,8 +170,8 @@ nodearray_sparse_value(const nodearray_sparse *elem)
 }
 
 static inline void
-nodearray_orr(nodearray *a, unsigned key, nodearray_value value,
-              unsigned max_sparse, unsigned max)
+nodearray_orr(nodearray_pool *pool, nodearray *a, unsigned key,
+              nodearray_value value, unsigned max_sparse, unsigned max)
 {
    assert(key < max);
 
@@ -127,8 +193,7 @@ nodearray_orr(nodearray *a, unsigned key, nodearray_value value,
       /* There are too many elements, so convert to a dense array */
       nodearray old = *a;
 
-      a->dense = (nodearray_value *)calloc(NODEARRAY_DENSE_ALIGN(max),
-                                           sizeof(nodearray_value));
+      a->dense = nodearray_pool_alloc(pool, max);
       a->size = max;
       a->sparse_capacity = ~0U;
 

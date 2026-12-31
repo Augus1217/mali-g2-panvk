@@ -148,6 +148,8 @@ struct drm_panthor_csif_info;
 /* True when the context speaks the CSF interface (queue groups and rings, no job atoms). */
 bool pan_kmod_kbase_is_csf(const struct pan_kmod_dev *dev);
 
+void *pan_kmod_kbase_bo_host(const struct pan_kmod_bo *bo);
+
 /* The firmware's interface, in the shape panthor reports it, so the CS builders size themselves
  * the same way on both kernels. */
 const struct drm_panthor_csif_info *pan_kmod_kbase_csif_props(const struct pan_kmod_dev *dev);

@@ -21,6 +21,7 @@
 #include "vk_util.h"
 
 #include "util/bitset.h"
+#include "util/u_debug.h"
 
 #include "genxml/gen_macros.h"
 
@@ -37,6 +38,10 @@
 #include "panvk_macros.h"
 #include "panvk_priv_bo.h"
 #include "panvk_sampler.h"
+
+#if PAN_ARCH == 15
+DEBUG_GET_ONCE_BOOL_OPTION(g2_desc_sparse, "PANVK_G2_DESC_SPARSE", false)
+#endif
 
 static const void *
 get_desc_slot_ptr(struct panvk_descriptor_set *set, uint32_t binding,
@@ -67,6 +72,18 @@ write_desc_data(struct panvk_descriptor_set *set, uint32_t binding,
           set->layout->desc_count);
 
    uint32_t offset_B = desc_offset + index * PANVK_DESCRIPTOR_SIZE;
+
+#if PAN_ARCH == 15
+   if (set->descs.dirty_max && desc_size) {
+      const size_t end = offset_B + desc_size;
+      const size_t gap = offset_B > set->descs.dirty_max
+                           ? offset_B - set->descs.dirty_max
+                           : end < set->descs.dirty_min ? set->descs.dirty_min - end : 0;
+      if (gap >= 4096 && debug_get_option_g2_desc_sparse() &&
+          set->pool && set->pool->mem.bo)
+         panvk_per_arch(descriptor_set_flush)(set);
+   }
+#endif
 
    memcpy((char *)set->descs.host + offset_B, desc_data, desc_size);
 

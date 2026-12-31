@@ -9,6 +9,7 @@
 #   OPT=0 builds for plain armv8-a.
 #   PGO=generate builds a driver that counts what it executes (use another BUILD_DIR), PGO=off one
 #   that ignores the profile in android/pgo (see README.md there); the default uses it.
+#   FRAYXEL=0 omits Frayxel 2x frame generation (mode 6), included by default (FRAYXEL=1).
 #   LSFG=1 builds frame generation's LSFG mode in (src/panfrost/vulkan/lsfg, GPL-3.0-or-later: such a
 #   driver is GPL-3.0-or-later as a whole).
 #
@@ -143,6 +144,7 @@ else
    # An existing build directory follows GRALLOC too.
    meson configure "$BUILD" -Dxclipse-gralloc-deps="$GRALLOC_DEPS"
 fi
+[ "${FRAYXEL:-1}" = 1 ] && OPTS="$OPTS -Dpanvk-g2-frayxel=true" || OPTS="$OPTS -Dpanvk-g2-frayxel=false"
 [ "${LSFG:-0}" = 1 ] && OPTS="$OPTS -Dpanvk-g2-lsfg=true" || OPTS="$OPTS -Dpanvk-g2-lsfg=false"
 meson configure "$BUILD" $OPTS -Dc_args="$ARCH" -Dcpp_args="$ARCH"
 

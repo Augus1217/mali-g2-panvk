@@ -229,6 +229,11 @@ struct pan_kmod_dev_props {
    /* Maximum number of threads per workgroup. */
    uint32_t max_threads_per_wg;
 
+   /* Workgroup thread count the dispatch splitting is tuned for, when the GPU
+    * takes larger workgroups than that. Zero means max_threads_per_wg.
+    */
+   uint32_t tuned_threads_per_wg;
+
    /* Number of registers per core. Can be used to determine the maximum
     * number of threads that can be allocated for a specific shader based on
     * the number of registers assigned to this shader.

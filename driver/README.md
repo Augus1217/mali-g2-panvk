@@ -52,6 +52,7 @@ Set these in the environment of either script.
 | `OPT=0` | Build for plain Armv8-A instead of Armv8.6-A. |
 | `PGO=off` | Ignore the [profile](android/pgo/README.md). |
 | `GRALLOC=0` | `build.sh` only: leave out the IMapper 4.0 code. |
+| `FRAYXEL=0` | Omit [Frayxel](src/panfrost/vulkan/frayxel/LICENSE) 2× frame generation. `build.sh` includes it by default (`FRAYXEL=1`). To use it, select **Frayxel 2×** in O3 Driver Assistant or set `PANVK_G2_FRAMEGEN=6`, then restart the game. |
 | `LSFG=1` | `build.sh` only: build [LSFG](src/panfrost/vulkan/lsfg/LICENSE.md) frame generation in. The driver is then GPL-3.0-or-later as a whole. |
 | `JOBS` | `build-linux.sh` only: number of compile jobs. |
 

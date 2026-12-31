@@ -68,6 +68,7 @@ struct lcra_graph {
     * [-7, 7] encoded by a 16-bit field
     */
    nodearray *linear;
+   nodearray_pool dense;
 };
 
 struct lcra_state {
@@ -159,7 +160,7 @@ lcra_add_constraint(struct lcra_graph *g, unsigned node, unsigned from,
                     nodearray_value constraint)
 {
    /* Use dense arrays after adding 256 elements */
-   nodearray_orr(&g->linear[node], from, constraint, 256, g->capacity);
+   nodearray_orr(&g->dense, &g->linear[node], from, constraint, 256, g->capacity);
 }
 
 static void
@@ -750,8 +751,9 @@ static void
 lcra_graph_fini(struct lcra_graph *g)
 {
    for (unsigned i = 0; i < g->node_count; ++i)
-      nodearray_reset(&g->linear[i]);
+      nodearray_reset(&g->dense, &g->linear[i]);
 
+   nodearray_pool_fini(&g->dense);
    bi_ra_liveness_fini(&g->liveness);
    bi_live_set_fini(&g->live);
    free(g->linear);
@@ -1483,7 +1485,7 @@ lcra_graph_update_spill(bi_context *ctx, struct lcra_graph *g, unsigned spilled)
          g->constraint_count[i] -= util_bitcount(was);
    }
 
-   nodearray_reset(row);
+   nodearray_reset(&g->dense, row);
    g->constraint_count[spilled] = -1;
    g->live_at_blend[spilled] = false;
 
@@ -2484,6 +2486,12 @@ bi_register_allocate(bi_context *ctx)
       else if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->inputs->is_blend &&
                (pan_g2_spill() & BITFIELD_BIT(10)))
          reduced = bi_opt_reuse_tls_fills(ctx);
+      if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->inputs->is_blend &&
+          (pan_g2_spill() & BITFIELD_BIT(11)))
+         reduced |= bi_opt_pack_tls_stores(ctx);
+      if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->inputs->is_blend &&
+          (pan_g2_spill() & BITFIELD_BIT(12)))
+         reduced |= bi_opt_pack_tls_loads(ctx);
    }
    if (reduced) {
       const unsigned spills = ctx->spills, fills = ctx->fills;

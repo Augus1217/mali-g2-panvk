@@ -8,7 +8,7 @@
 
 A Vulkan driver for Arm Mali-G2-Ultra-NX (Valhall v15) on stock Android and on DroidDeck's Linux runtime. It is Mesa's PanVK running on the kernel driver the device already has (kbase, `/dev/mali0`), so it needs no root and leaves the system driver in place.
 
-It is based on [JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk), the port of PanVK to kbase, and on [Mesa](https://gitlab.freedesktop.org/mesa/mesa).
+It is based on [JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk), the port of PanVK to kbase, and on [Mesa](https://gitlab.freedesktop.org/mesa/mesa). Frayxel 2× frame generation is by [shiquc](https://github.com/shiquc/Frayxel-Frame-Generation).
 
 ## Requirements
 
@@ -26,7 +26,7 @@ Download from [panvk.dotslash.pro](https://panvk.dotslash.pro) or [Releases](../
 
 **O3 Driver Assistant (optional)**
 
-`O3-Driver-Assistant-0.12.apk`, in English and Chinese:
+`O3-Driver-Assistant-0.13.apk`, in English and Chinese:
 
 - Checks for new versions and downloads the driver to `Download/PanVK` on the tablet.
 - Sets driver options per Android game and for the Steam games in DroidDeck: overlay, frame generation, frame rate limit and more.
@@ -36,10 +36,10 @@ Download from [panvk.dotslash.pro](https://panvk.dotslash.pro) or [Releases](../
 
 | App | ZIP | Steps |
 | --- | --- | --- |
-| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview4-Pair.zip` | More → Components → Drivers → Mix and match → Import .zip. |
-| Android app with a Vulkan driver picker | `PanVK-Mali-G2-Preview4-Android.zip` | Import it in the app's GPU driver settings, select it, restart the app. |
+| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview5-Pair.zip` | More → Components → Drivers → Mix and match → Import .zip. |
+| Android app with a Vulkan driver picker | `PanVK-Mali-G2-Preview5-Android.zip` | Import it in the app's GPU driver settings, select it, restart the app. |
 
-In DroidDeck, choose Preview 4 as the Linux runtime driver and leave the Android display driver as imported (Auto). Tapping Auto again can clear the runtime driver and turn MaliBridge back on. Keep MaliBridge and Venus off, then restart the session.
+In DroidDeck, choose Preview 5 as the Linux runtime driver and leave the Android display driver as imported (Auto). Tapping Auto again can clear the runtime driver and turn MaliBridge back on. Keep MaliBridge and Venus off, then restart the session.
 
 To go back, select your previous driver in the same place and restart the app or session. In DroidDeck, also restore your MaliBridge and Venus settings.
 
