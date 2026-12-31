@@ -22,6 +22,9 @@ class EncoderTest(unittest.TestCase):
         cls.encode = cls.library.va_v15_encode_from_valhall
         cls.encode.argtypes = [ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
         cls.encode.restype = ctypes.c_bool
+        cls.registers = cls.library.va_v15_encode_registers
+        cls.registers.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
+        cls.registers.restype = ctypes.c_bool
         cls.old = ISA(14)
         cls.new = ISA(15)
 
@@ -41,6 +44,27 @@ class EncoderTest(unittest.TestCase):
             if name == 'MKVEC':
                 self.assertEqual(fields['lanes2'], self.new.enums['swiz8_2_full_m']['b01'])
             self.assertEqual(self.new.encode(name, entry.get('variant'), **fields), word)
+
+    def test_registers_past_63(self):
+        # hi has the lowest bit of each v14 register field that stands for that register + 64
+        old = self.old.encode('FMA', 'f32', src0=1 | 64, src1=2, src2=3, dest_register_index=31,
+                              dest_width_narrow='none', flow='none', fau_page_index=0)
+        base, result = ctypes.c_uint64(), ctypes.c_uint64()
+        self.assertTrue(self.encode(old, ctypes.byref(base)))
+        self.assertTrue(self.registers(old, 0, ctypes.byref(result)))
+        self.assertEqual(base.value, result.value)
+        entry, low = self.new.decode(base.value)
+        self.assertEqual((low['src0'], low['src1'], low['dest_register_index']), (129, 2, 31))
+        for fields in itertools.product((0, 1), repeat=3):
+            hi = fields[0] | fields[1] << 8 | fields[2] << 40
+            self.assertTrue(self.registers(old, hi, ctypes.byref(result)))
+            _, got = self.new.decode(result.value)
+            want = dict(low, src0=129 + 64 * fields[0], src1=2 + 64 * fields[1],
+                        dest_register_index=31 + 64 * fields[2])
+            for name in ('src0', 'src1', 'src2', 'dest_register_index'):
+                self.assertEqual(got[name], want[name], name)
+        # Not a register field of this instruction
+        self.assertFalse(self.registers(old, 1 << 50, ctypes.byref(result)))
 
     def test_saturated_add_with_negative_zero(self):
         old = self.old.encode('FADD', 'f32', src0=101, src1=192,

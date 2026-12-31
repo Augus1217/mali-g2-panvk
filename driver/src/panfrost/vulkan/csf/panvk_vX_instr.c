@@ -48,7 +48,8 @@ panvk_instr_end_dispatch(enum panvk_subqueue_id id,
                       args->dispatch.base_group_z, args->dispatch.group_count_x,
                       args->dispatch.group_count_y,
                       args->dispatch.group_count_z, args->dispatch.group_size_x,
-                      args->dispatch.group_size_y, args->dispatch.group_size_z);
+                      args->dispatch.group_size_y, args->dispatch.group_size_z,
+                      args->dispatch.shader);
 }
 
 static void

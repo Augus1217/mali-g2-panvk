@@ -15,6 +15,7 @@
 #include "pan_nir.h"
 #include "pan_shader.h"
 
+#include "panvk_big_stack.h"
 #include "panvk_blend.h"
 #include "panvk_cmd_buffer.h"
 #include "panvk_device.h"
@@ -52,14 +53,64 @@ lower_load_blend_const(nir_builder *b, nir_instr *instr, UNUSED void *data)
    return true;
 }
 
+struct blend_shader_job {
+   struct panvk_device *dev;
+   const struct pan_blend_state *state;
+   nir_alu_type src0_type, src1_type;
+   unsigned rt;
+   const struct panvk_blend_shader_key *key;
+   VkShaderEXT handle;
+   VkResult result;
+};
+
+static void
+compile_blend_shader(void *data)
+{
+   struct blend_shader_job *job = data;
+   struct panvk_device *dev = job->dev;
+   struct panvk_physical_device *pdev =
+      to_panvk_physical_device(dev->vk.physical);
+   struct panvk_internal_shader *shader;
+
+   nir_shader *nir =
+      GENX(pan_blend_create_shader)(job->state, job->src0_type, job->src1_type,
+                                    job->rt);
+   PAN_NIR_SET_BLAKE3_INTERNAL(nir, job->key);
+
+   NIR_PASS(_, nir, nir_shader_instructions_pass, lower_load_blend_const,
+            nir_metadata_control_flow, NULL);
+
+   /* Compile the NIR shader */
+   struct pan_compile_inputs inputs = {
+      .arch = PAN_ARCH,
+      .model = pdev->model,
+      .is_blend = true,
+      /* Blend constants are loaded from the first four FAU words. */
+      .fau.reserved = 4,
+   };
+
+   pan_preprocess_nir(nir, PAN_ARCH);
+
+   job->result =
+      panvk_per_arch(create_internal_shader)(dev, nir, &inputs, &shader);
+
+   ralloc_free(nir);
+
+   if (job->result != VK_SUCCESS)
+      return;
+
+   job->handle = (VkShaderEXT)vk_meta_cache_object(
+      &dev->vk, &dev->meta, job->key, sizeof(*job->key),
+      VK_OBJECT_TYPE_SHADER_EXT,
+      (uint64_t)panvk_internal_shader_to_handle(shader));
+}
+
 static VkResult
 get_blend_shader(struct panvk_device *dev,
                  const struct pan_blend_state *state,
                  nir_alu_type src0_type, nir_alu_type src1_type,
                  unsigned rt, uint64_t *shader_addr)
 {
-   struct panvk_physical_device *pdev =
-      to_panvk_physical_device(dev->vk.physical);
    struct panvk_blend_shader_key key = {
       .type = PANVK_META_OBJECT_KEY_BLEND_SHADER,
       .info = {
@@ -85,40 +136,43 @@ get_blend_shader(struct panvk_device *dev,
    if (shader_handle != VK_NULL_HANDLE)
       goto out;
 
-   nir_shader *nir =
-      GENX(pan_blend_create_shader)(state, src0_type, src1_type, rt);
-   PAN_NIR_SET_BLAKE3_INTERNAL(nir, &key);
-
-   NIR_PASS(_, nir, nir_shader_instructions_pass, lower_load_blend_const,
-            nir_metadata_control_flow, NULL);
-
-   /* Compile the NIR shader */
-   struct pan_compile_inputs inputs = {
-      .arch = PAN_ARCH,
-      .model = pdev->model,
-      .is_blend = true,
-      /* Blend constants are loaded from the first four FAU words. */
-      .fau.reserved = 4,
+   struct blend_shader_job job = {
+      .dev = dev,
+      .state = state,
+      .src0_type = src0_type,
+      .src1_type = src1_type,
+      .rt = rt,
+      .key = &key,
    };
-
-   pan_preprocess_nir(nir, PAN_ARCH);
-
-   VkResult result =
-      panvk_per_arch(create_internal_shader)(dev, nir, &inputs, &shader);
-
-   ralloc_free(nir);
-
-   if (result != VK_SUCCESS)
-      return result;
-
-   shader_handle = (VkShaderEXT)vk_meta_cache_object(
-      &dev->vk, &dev->meta, &key, sizeof(key), VK_OBJECT_TYPE_SHADER_EXT,
-      (uint64_t)panvk_internal_shader_to_handle(shader));
+   panvk_big_stack_run(compile_blend_shader, &job);
+   if (job.result != VK_SUCCESS)
+      return job.result;
+   shader_handle = job.handle;
 
 out:
    shader = panvk_internal_shader_from_handle(shader_handle);
    *shader_addr = panvk_priv_mem_dev_addr(shader->code_mem);
    return VK_SUCCESS;
+}
+
+/* pan_blend_reads_dest() knows the equation only. */
+static bool
+reads_dest(const struct pan_blend_state *state, unsigned rt_idx)
+{
+   const struct pan_blend_rt_state *rt = &state->rts[rt_idx];
+
+   if (pan_blend_reads_dest(rt->equation))
+      return true;
+
+   /* nir_color_logicop() writes the source to these formats. */
+   if (!state->logicop_enable || !rt->equation.color_mask ||
+       util_format_is_float(rt->format) || util_format_is_srgb(rt->format))
+      return false;
+
+   return state->logicop_func != PIPE_LOGICOP_CLEAR &&
+          state->logicop_func != PIPE_LOGICOP_COPY &&
+          state->logicop_func != PIPE_LOGICOP_COPY_INVERTED &&
+          state->logicop_func != PIPE_LOGICOP_SET;
 }
 
 static void
@@ -137,7 +191,7 @@ emit_blend_desc(const struct pan_blend_state *state, uint8_t rt_idx,
       }
 
       cfg.srgb = util_format_is_srgb(rt->format);
-      cfg.load_destination = pan_blend_reads_dest(rt->equation);
+      cfg.load_destination = reads_dest(state, rt_idx);
       cfg.round_to_fb_precision = true;
       cfg.blend_constant = constant;
 
@@ -342,8 +396,11 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
       /* Disable blending for LOGICOP_NOOP unless the format is float/srgb */
       bool is_float = util_format_is_float(rt->format);
       if (bs.logicop_enable && bs.logicop_func == PIPE_LOGICOP_NOOP &&
-          !(is_float || util_format_is_srgb(rt->format)))
+          !(is_float || util_format_is_srgb(rt->format))) {
+         /* What is there stays: this draw must not kill it. */
+         blend_info->any_dest_read = true;
          continue;
+      }
 
       rt->nr_samples = color_attachment_samples[i];
       rt->equation.blend_enable = cb->attachments[i].blend_enable;
@@ -402,7 +459,7 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
          rt->equation.color_mask = 0xf;
 #endif
 
-      blend_info->any_dest_read |= pan_blend_reads_dest(rt->equation);
+      blend_info->any_dest_read |= reads_dest(&bs, i);
 
       if (blend_needs_shader(&bs, i, &ff_blend_constant)) {
          nir_alu_type src0_type = fs_info->bifrost.blend[loc].type;

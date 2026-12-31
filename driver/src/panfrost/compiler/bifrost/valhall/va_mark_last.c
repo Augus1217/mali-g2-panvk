@@ -30,10 +30,10 @@
  * be marked, do not mark either register.
  */
 
-static uint64_t
+static bi_regmask
 bi_staging_read_mask(const bi_instr *I)
 {
-   uint64_t mask = 0;
+   bi_regmask mask = 0;
 
    bi_foreach_src(I, s) {
       if (bi_is_staging_src(I, s) && !bi_is_null(I->src[s])) {
@@ -41,7 +41,7 @@ bi_staging_read_mask(const bi_instr *I)
          unsigned reg = I->src[s].value;
          unsigned count = bi_count_read_registers(I, s);
 
-         mask |= (BITFIELD64_MASK(count) << reg);
+         mask |= (bi_reg_mask(count) << reg);
       }
    }
 
@@ -132,7 +132,7 @@ va_mark_last(bi_context *ctx)
    va_analyze_scoreboard_reads(ctx);
 
    bi_foreach_block(ctx, block) {
-      uint64_t live = block->reg_live_out;
+      bi_regmask live = block->reg_live_out;
 
       /* Mark all last uses */
       bi_foreach_instr_in_block_rev(block, I) {
@@ -141,7 +141,7 @@ va_mark_last(bi_context *ctx)
                continue;
 
             unsigned nr = bi_count_read_registers(I, s);
-            uint64_t mask = BITFIELD64_MASK(nr) << I->src[s].value;
+            bi_regmask mask = bi_reg_mask(nr) << I->src[s].value;
 
             /* If the register dead after this instruction, it's the last use */
             I->src[s].discard = (live & mask) == 0;
@@ -165,8 +165,8 @@ va_mark_last(bi_context *ctx)
 
             assert(I->src[s].type == BI_INDEX_REGISTER);
 
-            uint64_t pending_regs = st.read[0] | st.read[1] | st.read[2];
-            bool pending = (pending_regs & BITFIELD64_BIT(I->src[s].value));
+            bi_regmask pending_regs = st.read[0] | st.read[1] | st.read[2];
+            bool pending = (pending_regs & BI_REG_BIT(I->src[s].value));
 
             if (bi_is_staging_src(I, s) || pending)
                I->src[s].discard = false;

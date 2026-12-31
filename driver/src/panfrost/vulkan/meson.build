@@ -53,6 +53,7 @@ panvk_tracepoints = custom_target(
 libpanvk_files = files(
   'panvk_async_bind.c',
   'panvk_bc_emu.c',
+  'panvk_big_stack.c',
   'panvk_bind_queue.c',
   'panvk_buffer.c',
   'panvk_cmd_pool.c',
@@ -73,6 +74,17 @@ libpanvk_files = files(
   'panvk_wsi.c',
 )
 libpanvk_files += [sha1_h]
+
+libpanvk_files += custom_target(
+  'panvk_big_stack_entrypoints.c',
+  input : ['panvk_big_stack_gen.py', vk_api_xml],
+  output : 'panvk_big_stack_entrypoints.c',
+  command : [
+    prog_python, '@INPUT0@', '--import-path', dir_source_root / 'src/vulkan/util',
+    '--xml', '@INPUT1@', '--out', '@OUTPUT@', '--beta', with_vulkan_beta.to_string(),
+  ],
+  depend_files : vk_entrypoints_depend_files,
+)
 
 # BC emulation (panvk_bc_emu.c): RADV's decoder/transcoder, one variant per carrier plane. PanVK's
 # variants read the lookup tables from a buffer (BC_TABLES_BUFFER): Bifrost copies any constant

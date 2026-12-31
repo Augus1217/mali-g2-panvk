@@ -134,10 +134,10 @@ instr_cycles(const bi_instr *I)
 
 struct spill_block {
    /* Set of values available in the register file at the end */
-   unsigned W_exit[BI_MAX_REGS];
+   unsigned W_exit[BI_NUM_REGS];
    unsigned nW_exit;
 
-   unsigned W_entry[BI_MAX_REGS];
+   unsigned W_entry[BI_NUM_REGS];
    unsigned nW_entry;
 
    /* Set of live-out spilled values at the end of the block */
@@ -224,6 +224,11 @@ struct spill_ctx {
    dist_t cmp_dist_min_remat_dst;
    bool prefer_backed;
    bool spill_header_phi;
+
+   /* Blocks in a loop, or NULL to store immediate phi sources at the start of
+    * the program (PAN_G2_SPILL bit 13).
+    */
+   const BITSET_WORD *loop_blocks;
 };
 
 static inline struct spill_block *
@@ -530,6 +535,31 @@ cmp_dist(const void *left_, const void *right_, void *ctx_)
       return (ldist > rdist) - (ldist < rdist);
 }
 
+/* Where to store an immediate, uniform or rematerialized source of a spilled
+ * phi. The start of the program always has a free register, but then threads
+ * that never reach the phi write their stack too, for example to initialize
+ * the variables of a loop they skip. The end of the predecessor runs on the way
+ * to the phi only. Stay at the start if the predecessor is in a loop, which
+ * would repeat the store, or has no register left. A preloaded register only
+ * holds its value there.
+ */
+static bi_cursor
+phi_const_store_position(struct spill_ctx *ctx, bi_block *pred, bi_index src)
+{
+   struct spill_block *sp = spill_block(ctx, pred);
+   unsigned pressure = 1;
+
+   if (!ctx->loop_blocks || src.type == BI_INDEX_REGISTER ||
+       BITSET_TEST(ctx->loop_blocks, pred->index) || bi_num_successors(pred) != 1)
+      return bi_before_function(ctx->shader);
+
+   for (unsigned i = 0; i < sp->nW_exit; ++i)
+      pressure += node_size(ctx, sp->W_exit[i]);
+
+   return pressure <= ctx->k ? bi_after_block_logical(pred)
+                             : bi_before_function(ctx->shader);
+}
+
 /*
  * Insert coupling code on block boundaries. This must ensure:
  *
@@ -550,13 +580,13 @@ insert_coupling_code(struct spill_ctx *ctx, bi_block *pred, bi_block *succ)
       if (!bi_idx_is_memory(I->dest[0]))
          continue;
 
-      bi_builder b =
-         bi_init_builder(ctx->shader, bi_before_function(ctx->shader));
-
       unsigned s = bi_predecessor_index(succ, pred);
+      bi_builder b = bi_init_builder(
+         ctx->shader, phi_const_store_position(ctx, pred, I->src[s]));
 
       /* Copy immediate/uniform phi sources to memory variables at the start of
-       * the program, where pressure is zero and hence the copy is legal.
+       * the program, where pressure is zero and hence the copy is legal, or
+       * where phi_const_store_position() found a register for it.
        */
       if (I->src[s].type != BI_INDEX_NORMAL) {
          assert(I->src[s].type == BI_INDEX_CONSTANT ||
@@ -1639,6 +1669,15 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
    ralloc_free(entry_freq);
    ralloc_free(entry_candidates);
 
+   BITSET_WORD *loop_blocks = NULL;
+   if (fs_spill & BITFIELD_BIT(13)) {
+      loop_blocks = BITSET_RZALLOC(memctx, ctx->num_blocks);
+      bi_foreach_block(ctx, block) {
+         if (block->loop_header)
+            bi_find_loop_blocks(ctx, block, loop_blocks);
+      }
+   }
+
    /* Now that all blocks are processed separately, stitch it together */
    bi_foreach_block(ctx, block) {
       struct spill_ctx sctx = {
@@ -1659,6 +1698,7 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
          .ssa_def_blocks = ssa_def_blocks,
          .arch = ctx->arch,
          .cmp_dist_min_remat_dst = 0,
+         .loop_blocks = loop_blocks,
       };
 
       bi_foreach_predecessor(block, pred) {

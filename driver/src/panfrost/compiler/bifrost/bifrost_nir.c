@@ -4314,7 +4314,8 @@ bi_single_loop_alu(nir_shader *nir, bool check_trip_count)
 static unsigned
 g2_register_step(const struct pan_shader_info *info)
 {
-   return info->work_reg_count <= 32 ? 32 : info->work_reg_count <= 48 ? 48 : 64;
+   return info->work_reg_count <= 32 ? 32 : info->work_reg_count <= 48 ? 48 :
+          info->work_reg_count <= 64 ? 64 : info->work_reg_count <= 80 ? 80 : 96;
 }
 
 static unsigned

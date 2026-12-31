@@ -88,10 +88,10 @@ bi_choose_scoreboard_slot(bi_instr *message)
    return 0;
 }
 
-uint64_t
+bi_regmask
 bi_instr_read_mask(bi_instr *I, bool staging_only)
 {
-   uint64_t mask = 0;
+   bi_regmask mask = 0;
 
    if (staging_only && !bi_get_opcode_props(I)->sr_read)
       return mask;
@@ -101,7 +101,7 @@ bi_instr_read_mask(bi_instr *I, bool staging_only)
          unsigned reg = I->src[s].value;
          unsigned count = bi_count_read_registers(I, s);
 
-         mask |= (BITFIELD64_MASK(count) << reg);
+         mask |= (bi_reg_mask(count) << reg);
       }
 
       if (staging_only)
@@ -111,10 +111,10 @@ bi_instr_read_mask(bi_instr *I, bool staging_only)
    return mask;
 }
 
-uint64_t
+bi_regmask
 bi_instr_write_mask(bi_instr *I)
 {
-   uint64_t mask = 0;
+   bi_regmask mask = 0;
 
    bi_foreach_dest(I, d) {
       if (bi_is_null(I->dest[d]))
@@ -125,7 +125,7 @@ bi_instr_write_mask(bi_instr *I)
       unsigned reg = I->dest[d].value;
       unsigned count = bi_count_write_registers(I, d);
 
-      mask |= (BITFIELD64_MASK(count) << reg);
+      mask |= (bi_reg_mask(count) << reg);
    }
 
    /* Instructions like AXCHG.i32 unconditionally both read and write
@@ -140,7 +140,7 @@ bi_instr_write_mask(bi_instr *I)
       unsigned reg = I->src[0].value;
       unsigned count = bi_count_write_registers(I, 0);
 
-      mask |= (BITFIELD64_MASK(count) << reg);
+      mask |= (bi_reg_mask(count) << reg);
    }
 
    return mask;
@@ -167,7 +167,7 @@ bi_push_clause(struct bi_scoreboard_state *st, bi_clause *clause)
 
 static void
 bi_depend_on_writers(bi_clause *clause, struct bi_scoreboard_state *st,
-                     uint64_t regmask)
+                     bi_regmask regmask)
 {
    for (unsigned slot = 0; slot < ARRAY_SIZE(st->write); ++slot) {
       if (!(st->write[slot] & regmask))
@@ -182,7 +182,7 @@ bi_depend_on_writers(bi_clause *clause, struct bi_scoreboard_state *st,
 
 static void
 bi_set_staging_barrier(bi_clause *clause, struct bi_scoreboard_state *st,
-                       uint64_t regmask)
+                       bi_regmask regmask)
 {
    for (unsigned slot = 0; slot < ARRAY_SIZE(st->read); ++slot) {
       if (!(st->read[slot] & regmask))

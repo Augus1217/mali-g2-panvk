@@ -54,6 +54,7 @@ class Generator:
         new_defs = {f.get('name'): f for f in target.findall('field') + target.findall('virtual')}
         cache = {}
         used = set()
+        high = set()
 
         def raw_old(key):
             used.add(key)
@@ -69,6 +70,9 @@ class Generator:
                 value = f'((uint64_t)(((int64_t)({value} << {64 - width})) >> {64 - width}))'
             if f.get('modifier', '').startswith('shr('):
                 value = f'({value} << {int(f.get("modifier")[4:-1])})'
+            if key.endswith('register_index') or key == 'staging_register_write_index':
+                high.add(pos)
+                value = f'({value} | (((hi >> {pos}) & 1) << 6))'
             return value
 
         def mapped(key):
@@ -98,6 +102,9 @@ class Generator:
                              f'(({value} & UINT64_C(128)) ? '
                              f'(({value} & UINT64_C(64)) ? UINT64_C(448) : {uniform}) : '
                              f'(({value} & UINT64_C(64)) ? UINT64_C(128) : UINT64_C(0))))')
+                    pos = int(of.get('pos'))
+                    high.add(pos)
+                    value = f'({value} | (((hi >> {pos}) & 1) << 6))'
                 oe = self.old.enums.get(of.get('type'))
                 ne = self.new.enums.get(nf.get('type'))
                 if oe is not None and ne is not None and any(ne.get(k) != n for k, n in oe.items()):
@@ -128,12 +135,15 @@ class Generator:
                 default = self.old.number(f.get('default', '0'), f.get('type'))
                 yield name, f'{raw_old(name)} != {self.literal(default)}'
 
-        return mapped, dropped
+        return mapped, dropped, high
 
     def generate(self):
         lines = ['#include <stdbool.h>', '#include <stdint.h>',
+                 'bool va_v15_encode_registers(uint64_t w, uint64_t hi, uint64_t *out);',
                  'bool va_v15_encode_from_valhall(uint64_t w, uint64_t *out);',
-                 'bool va_v15_encode_from_valhall(uint64_t w, uint64_t *out)', '{']
+                 '/* w is a v14 instruction, which has six bits for a register. hi has the lowest',
+                 ' * bit of each of its register fields set where the register is that one + 64. */',
+                 'bool va_v15_encode_registers(uint64_t w, uint64_t hi, uint64_t *out)', '{']
         supported = []
         unsupported = []
         checked = []
@@ -144,7 +154,7 @@ class Generator:
             lines.append(f'   if ((w & {self.literal(mask)}) == {self.literal(value)}) {{')
             try:
                 target = self.new.instructions[key]
-                resolver, dropped = self.mapping(source, target)
+                resolver, dropped, high = self.mapping(source, target)
                 body = ['      uint64_t encoded = 0;']
                 for idx, f in enumerate(target.findall('field')):
                     name = f.get('name')
@@ -168,6 +178,8 @@ class Generator:
                 for name, test in list(dropped()):
                     body.append(f'      if ({test}) return false; /* {name} */')
                     checked.append({'instruction': key, 'field': name})
+                # A register past r63 in an operand the new word does not have
+                body.append(f'      if (hi & ~{self.literal(sum(1 << p for p in high))}) return false;')
                 body.extend(['      *out = encoded;', '      return true;'])
                 lines += body
                 supported.append(key)
@@ -175,7 +187,9 @@ class Generator:
                 lines.append('      return false;')
                 unsupported.append({'instruction': key, 'reason': str(error)})
             lines.append('   }')
-        lines += ['   return false;', '}']
+        lines += ['   return false;', '}',
+                  'bool va_v15_encode_from_valhall(uint64_t w, uint64_t *out)', '{',
+                  '   return va_v15_encode_registers(w, 0, out);', '}']
         return '\n'.join(lines) + '\n', {'supported': supported, 'unsupported': unsupported,
                                          'no_v15_field': checked}
 

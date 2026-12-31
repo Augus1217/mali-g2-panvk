@@ -4439,7 +4439,8 @@ va_count_stats(bi_context *ctx, unsigned nr_ins, unsigned size,
       .spills = ctx->spills - ctx->g2_saved_spills,
       .fills = ctx->fills - ctx->g2_saved_fills,
       .spill_cost = ctx->spill_cost - ctx->g2_saved_spill_cost,
-      .registers_used = util_bitcount64(counts->reg_mask),
+      .registers_used = util_bitcount64((uint64_t)counts->reg_mask) +
+                         util_bitcount64((uint64_t)(counts->reg_mask >> 64)),
       .uniforms_used = counts->nr_fau_uniforms,
    };
 
@@ -4872,24 +4873,24 @@ g2_apply_copy(struct g2_copy_val *val, const bi_instr *I)
  * through tmp. Returns the number of moves, or ~0 when a cycle needs tmp and there is none.
  * With emit false it only counts. */
 static unsigned
-g2_emit_parallel_copy(bi_builder *b, const struct g2_copy_val *val, uint64_t need,
+g2_emit_parallel_copy(bi_builder *b, const struct g2_copy_val *val, bi_regmask need,
                       int tmp, bool emit)
 {
-   struct g2_copy_val cur[64];
+   struct g2_copy_val cur[BI_NUM_REGS];
    memcpy(cur, val, sizeof(cur));
    unsigned moves = 0;
 
    while (need) {
       /* Registers some pending copy still reads */
-      uint64_t read = 0;
-      u_foreach_bit64(r, need) {
+      bi_regmask read = 0;
+      bi_foreach_reg(r, need) {
          if (!cur[r].copy)
-            read |= BITFIELD64_BIT(cur[r].reg);
+            read |= BI_REG_BIT(cur[r].reg);
       }
 
       bool progress = false;
-      u_foreach_bit64(r, need) {
-         if (read & BITFIELD64_BIT(r))
+      bi_foreach_reg(r, need) {
+         if (read & BI_REG_BIT(r))
             continue;
 
          if (emit) {
@@ -4902,7 +4903,7 @@ g2_emit_parallel_copy(bi_builder *b, const struct g2_copy_val *val, uint64_t nee
                bi_mov_i32_to(b, bi_register(r), bi_register(cur[r].reg));
          }
          moves++;
-         need &= ~BITFIELD64_BIT(r);
+         need &= ~BI_REG_BIT(r);
          progress = true;
       }
 
@@ -4913,12 +4914,12 @@ g2_emit_parallel_copy(bi_builder *b, const struct g2_copy_val *val, uint64_t nee
       if (tmp < 0)
          return ~0;
 
-      unsigned r = u_bit_scan64(&(uint64_t){need});
+      unsigned r = bi_regs_ffs(need) - 1;
       if (emit)
          bi_mov_i32_to(b, bi_register(tmp), bi_register(r));
       moves++;
 
-      u_foreach_bit64(q, need) {
+      bi_foreach_reg(q, need) {
          if (!cur[q].copy && cur[q].reg == r)
             cur[q].reg = tmp;
       }
@@ -4973,8 +4974,8 @@ g2_merge_join_copies(bi_context *ctx)
       /* The block's copies that can move to its start */
       bi_instr *jc[16];
       unsigned njc = 0, scanned = 0;
-      uint64_t skip_read = 0, skip_write = 0;
-      uint64_t written = 0;
+      bi_regmask skip_read = 0, skip_write = 0;
+      bi_regmask written = 0;
 
       bi_foreach_instr_in_block(join, I) {
          if (I->branch_target || ++scanned > 24 || njc == ARRAY_SIZE(jc))
@@ -4983,23 +4984,23 @@ g2_merge_join_copies(bi_context *ctx)
          if (g2_is_word_copy(I)) {
             unsigned d = I->dest[0].value;
             bool src_ok = I->src[0].type != BI_INDEX_REGISTER ||
-                          !(skip_write & BITFIELD64_BIT(I->src[0].value));
+                          !(skip_write & BI_REG_BIT(I->src[0].value));
 
-            if (src_ok && !((skip_read | skip_write) & BITFIELD64_BIT(d))) {
+            if (src_ok && !((skip_read | skip_write) & BI_REG_BIT(d))) {
                jc[njc++] = I;
-               written |= BITFIELD64_BIT(d);
+               written |= BI_REG_BIT(d);
                continue;
             }
          }
 
          bi_foreach_src(I, s) {
             if (I->src[s].type == BI_INDEX_REGISTER)
-               skip_read |= BITFIELD64_MASK(bi_count_read_registers(I, s))
+               skip_read |= bi_reg_mask(bi_count_read_registers(I, s))
                             << I->src[s].value;
          }
          bi_foreach_dest(I, d) {
             if (I->dest[d].type == BI_INDEX_REGISTER)
-               skip_write |= BITFIELD64_MASK(bi_count_write_registers(I, d))
+               skip_write |= bi_reg_mask(bi_count_write_registers(I, d))
                              << I->dest[d].value;
          }
       }
@@ -5008,7 +5009,7 @@ g2_merge_join_copies(bi_context *ctx)
          continue;
 
       /* Live at the start of the block once its copies are gone */
-      uint64_t live = join->reg_live_out;
+      bi_regmask live = join->reg_live_out;
       bi_foreach_instr_in_block_rev(join, I) {
          bool moved = false;
          for (unsigned i = 0; i < njc; ++i)
@@ -5019,8 +5020,8 @@ g2_merge_join_copies(bi_context *ctx)
 
       /* Plan every predecessor first; change nothing unless all of them can be done */
       struct {
-         struct g2_copy_val val[64];
-         uint64_t need;
+         struct g2_copy_val val[BI_NUM_REGS];
+         bi_regmask need;
          int tmp;
          unsigned run;
       } *plan = calloc(bi_num_predecessors(join), sizeof(*plan));
@@ -5029,7 +5030,7 @@ g2_merge_join_copies(bi_context *ctx)
 
       bi_foreach_predecessor(join, pred) {
          struct g2_copy_val *val = plan[p].val;
-         for (unsigned r = 0; r < 64; ++r)
+         for (unsigned r = 0; r < BI_NUM_REGS; ++r)
             val[r] = (struct g2_copy_val){.reg = r};
 
          /* The run of copies the predecessor ends with */
@@ -5044,34 +5045,34 @@ g2_merge_join_copies(bi_context *ctx)
             run++;
          }
 
-         uint64_t wr = written;
+         bi_regmask wr = written;
          if (first) {
             for (bi_instr *I = first; &I->link != &(*pred)->instructions;
                  I = list_entry(I->link.next, bi_instr, link)) {
                if (I->branch_target)
                   break;
                g2_apply_copy(val, I);
-               wr |= BITFIELD64_BIT(I->dest[0].value);
+               wr |= BI_REG_BIT(I->dest[0].value);
             }
          }
          for (unsigned i = 0; i < njc; ++i)
             g2_apply_copy(val, jc[i]);
 
-         uint64_t need = 0;
-         u_foreach_bit64(r, live) {
+         bi_regmask need = 0;
+         bi_foreach_reg(r, live) {
             if (val[r].copy || val[r].reg != r)
-               need |= BITFIELD64_BIT(r);
+               need |= BI_REG_BIT(r);
          }
 
          /* A register to park a cycle in: one the copies already clobber, dead after them
           * and not read by the parallel copy. */
-         uint64_t srcs = 0;
-         u_foreach_bit64(r, need) {
+         bi_regmask srcs = 0;
+         bi_foreach_reg(r, need) {
             if (!val[r].copy)
-               srcs |= BITFIELD64_BIT(val[r].reg);
+               srcs |= BI_REG_BIT(val[r].reg);
          }
-         uint64_t spare = wr & ~live & ~srcs;
-         plan[p].tmp = spare ? (int)u_bit_scan64(&spare) : -1;
+         bi_regmask spare = wr & ~live & ~srcs;
+         plan[p].tmp = spare ? (int)bi_regs_ffs(spare) - 1 : -1;
          plan[p].need = need;
          plan[p].run = run;
 
@@ -5123,7 +5124,7 @@ static bool
 g2_immutable_move(const bi_instr *I)
 {
    if ((I->op != BI_OPCODE_MOV_I32 && I->op != BI_OPCODE_IADD_IMM_I32) ||
-       I->dest[0].type != BI_INDEX_REGISTER || I->dest[0].value >= BI_MAX_REGS ||
+       I->dest[0].type != BI_INDEX_REGISTER || I->dest[0].value >= BI_NUM_REGS ||
        I->dest[0].offset || I->dest[0].swizzle != BI_SWIZZLE_H01 ||
        I->src[0].type != BI_INDEX_FAU)
       return false;
@@ -5144,7 +5145,7 @@ g2_same_immutable(const bi_instr *a, const bi_instr *b)
 static void
 g2_reuse_incoming_constants(bi_context *ctx)
 {
-   const bi_instr *(*out)[BI_MAX_REGS] = calloc(ctx->num_blocks, sizeof(*out));
+   const bi_instr *(*out)[BI_NUM_REGS] = calloc(ctx->num_blocks, sizeof(*out));
    if (!out)
       return;
 
@@ -5162,7 +5163,7 @@ g2_reuse_incoming_constants(bi_context *ctx)
             memcpy(known, incoming, sizeof(*out));
             first = false;
          } else {
-            for (unsigned r = 0; r < BI_MAX_REGS; ++r) {
+            for (unsigned r = 0; r < BI_NUM_REGS; ++r) {
                if (!g2_same_immutable(known[r], incoming[r]))
                   known[r] = NULL;
             }
@@ -5177,7 +5178,7 @@ g2_reuse_incoming_constants(bi_context *ctx)
             else
                known[r] = I;
          } else {
-            u_foreach_bit64(r, bi_instr_write_mask(I))
+            bi_foreach_reg(r, bi_instr_write_mask(I))
                known[r] = NULL;
          }
       }
@@ -5194,19 +5195,19 @@ g2_reuse_incoming_constants(bi_context *ctx)
 static void
 g2_drop_redundant_copies(bi_context *ctx)
 {
-   uint8_t leader[64];
+   uint8_t leader[BI_NUM_REGS];
    const bool constants = pan_g2_isel() & BITFIELD_BIT(23);
 
    bi_foreach_block(ctx, block) {
-      const bi_instr *known[BI_MAX_REGS] = {0};
-      for (unsigned r = 0; r < 64; ++r)
+      const bi_instr *known[BI_NUM_REGS] = {0};
+      for (unsigned r = 0; r < BI_NUM_REGS; ++r)
          leader[r] = r;
 
       bi_foreach_instr_in_block_safe(block, I) {
          /* A blend shader runs in this register file and clobbers what it likes. */
          if (I->op == BI_OPCODE_BLEND) {
             memset(known, 0, sizeof(known));
-            for (unsigned r = 0; r < 64; ++r)
+            for (unsigned r = 0; r < BI_NUM_REGS; ++r)
                leader[r] = r;
             continue;
          }
@@ -5220,7 +5221,7 @@ g2_drop_redundant_copies(bi_context *ctx)
          }
          if (I->op == BI_OPCODE_MOV_I32 && I->nr_dests == 1 &&
              I->dest[0].type == BI_INDEX_REGISTER && I->src[0].type == BI_INDEX_REGISTER &&
-             I->dest[0].value < 64 && I->src[0].value < 64 &&
+             I->dest[0].value < BI_NUM_REGS && I->src[0].value < BI_NUM_REGS &&
              I->src[0].swizzle == BI_SWIZZLE_H01 && !I->src[0].abs && !I->src[0].neg &&
              I->dest[0].swizzle == BI_SWIZZLE_H01 && !I->src[0].offset && !I->dest[0].offset) {
             const unsigned d = I->dest[0].value, sl = leader[I->src[0].value];
@@ -5228,7 +5229,7 @@ g2_drop_redundant_copies(bi_context *ctx)
                bi_remove_instruction(I);
                continue;
             }
-            for (unsigned r = 0; r < 64; ++r) {
+            for (unsigned r = 0; r < BI_NUM_REGS; ++r) {
                if (leader[r] == d && r != d)
                   leader[r] = r;
             }
@@ -5242,8 +5243,8 @@ g2_drop_redundant_copies(bi_context *ctx)
             if (I->dest[di].type != BI_INDEX_REGISTER)
                continue;
             const unsigned n = bi_count_write_registers(I, di);
-            for (unsigned w = I->dest[di].value; w < MIN2(I->dest[di].value + n, 64); ++w) {
-               for (unsigned r = 0; r < 64; ++r) {
+            for (unsigned w = I->dest[di].value; w < MIN2(I->dest[di].value + n, BI_NUM_REGS); ++w) {
+               for (unsigned r = 0; r < BI_NUM_REGS; ++r) {
                   if (leader[r] == w && r != w)
                      leader[r] = r;
                }
@@ -5279,7 +5280,7 @@ g2_merge_tls(bi_context *ctx)
          bool load = I->nr_dests != 0;
          bi_index reg = load ? I->dest[0] : I->src[0];
          if (reg.type != BI_INDEX_REGISTER || reg.offset || reg.abs || reg.neg ||
-             reg.swizzle != BI_SWIZZLE_H01 || reg.value + words > BI_MAX_REGS) {
+             reg.swizzle != BI_SWIZZLE_H01 || reg.value + words > BI_NUM_REGS) {
             prev = NULL;
             continue;
          }
@@ -5302,7 +5303,7 @@ g2_merge_tls(bi_context *ctx)
 }
 
 static void
-g2_merge_fill_run(bi_block *block, bi_instr *tail, uint64_t busy, unsigned limit)
+g2_merge_fill_run(bi_block *block, bi_instr *tail, bi_regmask busy, unsigned limit)
 {
    bi_instr *fill[4], *use[4];
    unsigned count = 0, reg = 0, base = 0;
@@ -5331,8 +5332,8 @@ g2_merge_fill_run(bi_block *block, bi_instr *tail, uint64_t busy, unsigned limit
           alu->op == BI_OPCODE_MMUL_V4U8)
          break;
 
-      uint64_t read = bi_instr_read_mask(alu, false);
-      if (!(read & BITFIELD64_BIT(reg)))
+      bi_regmask read = bi_instr_read_mask(alu, false);
+      if (!(read & BI_REG_BIT(reg)))
          break;
       bi_foreach_src(alu, s) {
          if (alu->src[s].type == BI_INDEX_REGISTER &&
@@ -5340,18 +5341,18 @@ g2_merge_fill_run(bi_block *block, bi_instr *tail, uint64_t busy, unsigned limit
               va_src_info(alu->op, s).size == VA_SIZE_64))
             return;
       }
-      busy |= bi_instr_write_mask(alu) | (read & ~BITFIELD64_BIT(reg));
-      if (busy & BITFIELD64_BIT(reg))
+      busy |= bi_instr_write_mask(alu) | (read & ~BI_REG_BIT(reg));
+      if (busy & BI_REG_BIT(reg))
          break;
 
       if (count) {
-         uint64_t available = BITFIELD64_MASK(limit) & ~busy;
-         uint64_t starts = available & UINT64_C(0x5555555555555555);
+         bi_regmask available = bi_reg_mask(limit) & ~busy;
+         bi_regmask starts = available & BI_REGS_EVEN;
          for (unsigned i = 1; i <= count; i++)
             starts &= available >> i;
          if (!starts)
             break;
-         base = (starts & BITFIELD64_BIT(reg)) ? reg : ffsll(starts) - 1;
+         base = (starts & BI_REG_BIT(reg)) ? reg : bi_regs_ffs(starts) - 1;
       }
 
       fill[count] = load;
@@ -5379,7 +5380,7 @@ g2_merge_fill_run(bi_block *block, bi_instr *tail, uint64_t busy, unsigned limit
 static void
 g2_merge_interleaved_fills(bi_context *ctx)
 {
-   uint64_t partial = 0;
+   bi_regmask partial = 0;
    bi_foreach_instr_global(ctx, I) {
       bi_foreach_dest(I, d) {
          if (I->dest[d].type == BI_INDEX_REGISTER && I->dest[d].swizzle != BI_SWIZZLE_H01)
@@ -5389,7 +5390,7 @@ g2_merge_interleaved_fills(bi_context *ctx)
 
    bi_postra_liveness(ctx);
    bi_foreach_block(ctx, block) {
-      uint64_t live = block->reg_live_out;
+      bi_regmask live = block->reg_live_out;
       bi_foreach_instr_in_block_rev(block, I) {
          if (I->link.prev != &block->instructions && bi_prev_op(I)->op == BI_OPCODE_LOAD_I32)
             g2_merge_fill_run(block, I, live | partial, ctx->info.work_reg_count);
@@ -5448,8 +5449,8 @@ g2_coalesce_word_copies(bi_context *ctx)
              mov->dest[0].swizzle != BI_SWIZZLE_H01)
             continue;
 
-         const uint64_t src = BITFIELD64_BIT(mov->src[0].value);
-         const uint64_t dst = BITFIELD64_BIT(mov->dest[0].value);
+         const bi_regmask src = BI_REG_BIT(mov->src[0].value);
+         const bi_regmask dst = BI_REG_BIT(mov->dest[0].value);
          unsigned distance = 0;
          bool killed = false;
          bi_foreach_instr_in_block_from(block, I, bi_next_op(mov)) {
@@ -5470,8 +5471,8 @@ g2_coalesce_word_copies(bi_context *ctx)
             if (++distance > 32 || bi_is_branch(I))
                break;
 
-            uint64_t read = bi_instr_read_mask(I, false);
-            uint64_t write = bi_instr_write_mask(I);
+            bi_regmask read = bi_instr_read_mask(I, false);
+            bi_regmask write = bi_instr_write_mask(I);
             if ((read | write) & dst)
                break;
             if (!(write & src)) {
@@ -5569,7 +5570,7 @@ static void
 g2_fold_fragment_immediates(bi_context *ctx)
 {
    bool candidate = false;
-   uint64_t partial = 0;
+   bi_regmask partial = 0;
    bi_foreach_instr_global(ctx, I) {
       candidate |= I->op == BI_OPCODE_IADD_IMM_I32;
       bi_foreach_dest(I, d) {
@@ -5587,16 +5588,16 @@ g2_fold_fragment_immediates(bi_context *ctx)
     */
    bi_postra_liveness(ctx);
    bi_foreach_block(ctx, block) {
-      bi_instr *only[BI_MAX_REGS] = {0};
-      uint64_t live = block->reg_live_out;
+      bi_instr *only[BI_NUM_REGS] = {0};
+      bi_regmask live = block->reg_live_out;
       bi_foreach_instr_in_block_safe_rev(block, I) {
          if (I->op == BI_OPCODE_IADD_IMM_I32 && !I->saturate && g2_immutable_move(I)) {
             unsigned r = I->dest[0].value;
-            if (only[r] && !(partial & BITFIELD64_BIT(r)) &&
+            if (only[r] && !(partial & BI_REG_BIT(r)) &&
                 g2_fold_immediate(ctx->info.fau, I, only[r])) {
                ctx->g2_folded_imm = true;
                only[r] = NULL;
-               live &= ~BITFIELD64_BIT(r);
+               live &= ~BI_REG_BIT(r);
                bi_remove_instruction(I);
                continue;
             }
@@ -5607,14 +5608,14 @@ g2_fold_fragment_immediates(bi_context *ctx)
          bi_foreach_dest(I, d) {
             if (I->dest[d].type != BI_INDEX_REGISTER)
                continue;
-            uint64_t written = BITFIELD64_MASK(bi_count_write_registers(I, d)) << I->dest[d].value;
+            bi_regmask written = bi_reg_mask(bi_count_write_registers(I, d)) << I->dest[d].value;
             live &= ~written;
-            u_foreach_bit64(r, written)
+            bi_foreach_reg(r, written)
                only[r] = NULL;
          }
-         uint64_t read = bi_instr_read_mask(I, false);
-         u_foreach_bit64(r, read)
-            only[r] = (live & BITFIELD64_BIT(r)) ? NULL : I;
+         bi_regmask read = bi_instr_read_mask(I, false);
+         bi_foreach_reg(r, read)
+            only[r] = (live & BI_REG_BIT(r)) ? NULL : I;
          live |= read;
       }
    }
@@ -5709,7 +5710,7 @@ bi_opt_reuse_tls_fills(bi_context *ctx)
    bool progress = false;
    bi_foreach_block(ctx, block) {
       bi_instr *prev = NULL;
-      uint64_t reads = 0, writes = 0;
+      bi_regmask reads = 0, writes = 0;
 
       bi_foreach_instr_in_block_safe(block, I) {
          unsigned words = va_direct_tls_words(I);
@@ -5724,7 +5725,7 @@ bi_opt_reuse_tls_fills(bi_context *ctx)
          }
 
          bi_index dest = I->dest[0];
-         if (dest.type != BI_INDEX_REGISTER || dest.value + words > BI_MAX_REGS ||
+         if (dest.type != BI_INDEX_REGISTER || dest.value + words > BI_NUM_REGS ||
              !bi_is_value_equiv(dest, bi_register(dest.value))) {
             prev = NULL;
             continue;
@@ -5732,8 +5733,8 @@ bi_opt_reuse_tls_fills(bi_context *ctx)
 
          if (prev && prev->byte_offset == I->byte_offset &&
              prev->dest[0].value == dest.value) {
-            uint64_t earlier = bi_instr_write_mask(prev);
-            uint64_t later = bi_instr_write_mask(I);
+            bi_regmask earlier = bi_instr_write_mask(prev);
+            bi_regmask later = bi_instr_write_mask(I);
             if (!(writes & (earlier | later)) && !(reads & (later & ~earlier))) {
                if (later & ~earlier)
                   prev->op = I->op;
@@ -5781,13 +5782,13 @@ g2_tls_store_movable(bi_instr *I)
 }
 
 static bool
-g2_pack_tls_store_run(bi_context *ctx, bi_block *block, bi_instr *tail, uint64_t live)
+g2_pack_tls_store_run(bi_context *ctx, bi_block *block, bi_instr *tail, bi_regmask live)
 {
    bi_instr *stores[4] = {tail};
    unsigned count = 1, chosen = 0, base = 0, distance = 0;
-   uint64_t busy = live;
+   bi_regmask busy = live;
    if (pan_g2_preload_direct())
-      busy |= BITFIELD64_BIT(1);
+      busy |= BI_REG_BIT(1);
    for (bi_instr *I = tail; ; I = bi_prev_op(I)) {
       busy |= bi_instr_read_mask(I, false) | bi_instr_write_mask(I);
       if (I != tail && g2_tls_store(I)) {
@@ -5795,13 +5796,13 @@ g2_pack_tls_store_run(bi_context *ctx, bi_block *block, bi_instr *tail, uint64_t
              I->byte_offset != tail->byte_offset - (int)count * 4)
             break;
          stores[count++] = I;
-         uint64_t available = BITFIELD64_MASK(ctx->info.work_reg_count) & ~busy;
-         uint64_t starts = available & UINT64_C(0x5555555555555555);
+         bi_regmask available = bi_reg_mask(ctx->info.work_reg_count) & ~busy;
+         bi_regmask starts = available & BI_REGS_EVEN;
          for (unsigned n = 1; n < count; ++n)
             starts &= available >> n;
          if (starts) {
             chosen = count;
-            base = ffsll(starts) - 1;
+            base = bi_regs_ffs(starts) - 1;
          }
          if (count == ARRAY_SIZE(stores))
             break;
@@ -5835,7 +5836,7 @@ bi_opt_pack_tls_stores(bi_context *ctx)
    bool progress = false;
    bi_postra_liveness(ctx);
    bi_foreach_block(ctx, block) {
-      uint64_t live = block->reg_live_out;
+      bi_regmask live = block->reg_live_out;
       bi_foreach_instr_in_block_rev(block, I) {
          if (g2_tls_store(I))
             progress |= g2_pack_tls_store_run(ctx, block, I, live);
@@ -5854,11 +5855,11 @@ g2_tls_load(const bi_instr *I)
 }
 
 static bool
-g2_pack_tls_load_run(bi_context *ctx, bi_block *block, bi_instr *tail, uint64_t live)
+g2_pack_tls_load_run(bi_context *ctx, bi_block *block, bi_instr *tail, bi_regmask live)
 {
    bi_instr *loads[4] = {tail};
    unsigned count = 1, chosen = 0, base = 0, distance = 0;
-   uint64_t busy = live;
+   bi_regmask busy = live;
    for (bi_instr *I = tail; ; I = bi_prev_op(I)) {
       if (bi_is_branch(I) || bi_is_scheduling_barrier(I) || I->flow)
          break;
@@ -5867,13 +5868,13 @@ g2_pack_tls_load_run(bi_context *ctx, bi_block *block, bi_instr *tail, uint64_t 
          if ((I->byte_offset >> 4) == (tail->byte_offset >> 4) &&
              I->byte_offset == tail->byte_offset - (int)count * 4) {
             loads[count++] = I;
-            uint64_t available = BITFIELD64_MASK(ctx->info.work_reg_count) & ~busy;
-            uint64_t starts = available & UINT64_C(0x5555555555555555);
+            bi_regmask available = bi_reg_mask(ctx->info.work_reg_count) & ~busy;
+            bi_regmask starts = available & BI_REGS_EVEN;
             for (unsigned n = 1; n < count; ++n)
                starts &= available >> n;
             if (starts) {
                chosen = count;
-               base = ffsll(starts) - 1;
+               base = bi_regs_ffs(starts) - 1;
             }
             if (count == ARRAY_SIZE(loads))
                break;
@@ -5905,7 +5906,7 @@ bool
 bi_opt_pack_tls_loads(bi_context *ctx)
 {
    bool progress = false;
-   uint64_t partial = pan_g2_preload_direct() ? BITFIELD64_BIT(1) : 0;
+   bi_regmask partial = pan_g2_preload_direct() ? BI_REG_BIT(1) : 0;
    bi_foreach_instr_global(ctx, I) {
       bi_foreach_dest(I, d) {
          if (I->dest[d].type == BI_INDEX_REGISTER && I->dest[d].swizzle != BI_SWIZZLE_H01)
@@ -5914,7 +5915,7 @@ bi_opt_pack_tls_loads(bi_context *ctx)
    }
    bi_postra_liveness(ctx);
    bi_foreach_block(ctx, block) {
-      uint64_t live = block->reg_live_out;
+      bi_regmask live = block->reg_live_out;
       bi_foreach_instr_in_block_rev(block, I) {
          if (g2_tls_load(I))
             progress |= g2_pack_tls_load_run(ctx, block, I, live | partial);
@@ -5948,7 +5949,7 @@ bi_opt_pair_fetches(bi_context *ctx)
    bi_foreach_block(ctx, block) {
       bi_instr *first = NULL;
       unsigned gap = 0;
-      uint64_t reads = 0, writes = 0;
+      bi_regmask reads = 0, writes = 0;
       bi_foreach_instr_in_block_safe(block, I) {
          if (!g2_fetch_xy(I)) {
             if (first && gap < 12 && !I->flow && !bi_is_branch(I) &&
@@ -5984,7 +5985,7 @@ bi_opt_pair_fetches(bi_context *ctx)
 }
 
 static void
-g2_overlap_tex(bi_block *block, bi_instr *next, uint64_t *live, uint64_t reserved)
+g2_overlap_tex(bi_block *block, bi_instr *next, bi_regmask *live, bi_regmask reserved)
 {
    bi_instr *defer[16], *first = next;
    unsigned distance = 0;
@@ -5998,12 +5999,12 @@ g2_overlap_tex(bi_block *block, bi_instr *next, uint64_t *live, uint64_t reserve
          return;
    } while (true);
 
-   uint64_t result = bi_instr_write_mask(first);
-   uint64_t remaining = result, reads = 0, writes = 0;
-   uint64_t busy = reserved | *live | result | bi_instr_read_mask(first, false);
+   bi_regmask result = bi_instr_write_mask(first);
+   bi_regmask remaining = result, reads = 0, writes = 0;
+   bi_regmask busy = reserved | *live | result | bi_instr_read_mask(first, false);
    unsigned count = 0;
    for (bi_instr *I = bi_next_op(first);; I = bi_next_op(I)) {
-      uint64_t r = bi_instr_read_mask(I, false), w = bi_instr_write_mask(I);
+      bi_regmask r = bi_instr_read_mask(I, false), w = bi_instr_write_mask(I);
       busy |= r | w;
       if ((r & (remaining | writes)) || (w & (reads | writes))) {
          if (I == next)
@@ -6020,19 +6021,19 @@ g2_overlap_tex(bi_block *block, bi_instr *next, uint64_t *live, uint64_t reserve
    if (!count || remaining == result || (remaining & (*live | reserved)))
       return;
 
-   uint64_t starts = ~busy & UINT64_C(0x5555555555555555);
+   bi_regmask starts = ~busy & BI_REGS_EVEN;
    for (unsigned i = 1; i < bi_count_write_registers(first, 0); i++)
       starts &= ~busy >> i;
    if (!starts)
       return;
 
-   const unsigned base = ffsll(starts) - 1, old = first->dest[0].value;
+   const unsigned base = bi_regs_ffs(starts) - 1, old = first->dest[0].value;
    first->dest[0].value = base;
    remaining = result;
    for (bi_instr *I = bi_next_op(first); I != next; I = bi_next_op(I)) {
       bi_foreach_src(I, s) {
          bi_index *src = &I->src[s];
-         if (src->type == BI_INDEX_REGISTER && (remaining & BITFIELD64_BIT(src->value)))
+         if (src->type == BI_INDEX_REGISTER && (remaining & BI_REG_BIT(src->value)))
             src->value = base + (src->value - old);
       }
       remaining &= ~bi_instr_write_mask(I);
@@ -6049,7 +6050,7 @@ g2_overlap_tex(bi_block *block, bi_instr *next, uint64_t *live, uint64_t reserve
 static void
 g2_overlap_textures(bi_context *ctx)
 {
-   uint64_t reserved = BITFIELD64_MASK(16) | ~BITFIELD64_MASK(ctx->info.work_reg_count);
+   bi_regmask reserved = bi_reg_mask(16) | ~bi_reg_mask(ctx->info.work_reg_count);
    unsigned textures = 0;
    bi_foreach_instr_global(ctx, I) {
       textures += g2_pair_tex(I);
@@ -6063,7 +6064,7 @@ g2_overlap_textures(bi_context *ctx)
 
    bi_postra_liveness(ctx);
    bi_foreach_block(ctx, block) {
-      uint64_t live = block->reg_live_out;
+      bi_regmask live = block->reg_live_out;
       bi_foreach_instr_in_block_rev(block, I) {
          if (g2_pair_tex(I))
             g2_overlap_tex(block, I, &live, reserved);
@@ -6098,7 +6099,7 @@ g2_var_tex_match(const bi_instr *load, const bi_instr *tex)
 static void
 g2_fuse_var_tex(bi_context *ctx)
 {
-   uint64_t partial = 0;
+   bi_regmask partial = 0;
    bool candidate = false;
    bi_foreach_block(ctx, block) {
       bi_foreach_instr_in_block(block, I) {
@@ -6116,7 +6117,7 @@ g2_fuse_var_tex(bi_context *ctx)
 
    bi_postra_liveness(ctx);
    bi_foreach_block(ctx, block) {
-      uint64_t live = block->reg_live_out;
+      bi_regmask live = block->reg_live_out;
       bi_instr *remove = NULL;
       bi_foreach_instr_in_block_safe_rev(block, I) {
          if (I == remove) {
@@ -6151,24 +6152,24 @@ g2_fau_multiplier(const bi_instr *I)
 }
 
 static bool
-g2_cache_fau_multiplier(bi_context *ctx, bi_block *block, bi_instr *tail, uint64_t live)
+g2_cache_fau_multiplier(bi_context *ctx, bi_block *block, bi_instr *tail, bi_regmask live)
 {
-   uint64_t busy = live;
+   bi_regmask busy = live;
    if (ctx->stage == MESA_SHADER_FRAGMENT && pan_g2_preload_direct())
-      busy |= BITFIELD64_BIT(1);
+      busy |= BI_REG_BIT(1);
    bi_instr *first = NULL;
    unsigned count = 0, reg = 0, distance = 0;
    for (bi_instr *I = tail; ; I = bi_prev_op(I)) {
       if (bi_is_branch(I) || bi_is_scheduling_barrier(I) || I->flow)
          break;
       busy |= bi_instr_read_mask(I, false) | bi_instr_write_mask(I);
-      const uint64_t available = BITFIELD64_MASK(ctx->info.work_reg_count) & ~busy;
+      const bi_regmask available = bi_reg_mask(ctx->info.work_reg_count) & ~busy;
       if (!available)
          break;
       if (g2_fau_multiplier(I) && bi_is_word_equiv(I->src[1], tail->src[1])) {
          if (++count >= 3) {
             first = I;
-            reg = ffsll(available) - 1;
+            reg = bi_regs_ffs(available) - 1;
          }
       }
       if (++distance == 64 || I->link.prev == &block->instructions)
@@ -6194,7 +6195,7 @@ bi_opt_cache_fau_multipliers(bi_context *ctx)
    bool progress = false;
    bi_postra_liveness(ctx);
    bi_foreach_block(ctx, block) {
-      uint64_t live = block->reg_live_out;
+      bi_regmask live = block->reg_live_out;
       bi_foreach_instr_in_block_rev(block, I) {
          if (g2_fau_multiplier(I))
             progress |= g2_cache_fau_multiplier(ctx, block, I, live);
@@ -7102,8 +7103,8 @@ g2_try_slack(bi_context *ctx, nir_shader *nir, const struct pan_compile_inputs *
          mode |= G2_LAT_SHADER | (ctx->g2_latency & 0xff00);
    }
    bi_context *other =
-      bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, mode, slack, cap, 0,
-                             max_mem);
+      bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, mode, slack, cap,
+                             ctx->g2_reg_cap, max_mem);
 
    bool keep = ctx->g2_lcra_gave_up ||
                (!other->g2_lcra_gave_up &&
@@ -7146,10 +7147,10 @@ g2_compute_gcm_better(const struct valhall_stats *orig, const struct valhall_sta
           (alt->ls < orig->ls || alt->t < orig->t);
 }
 
-/* Instructions an invocation executes on average when every branch goes either way equally
- * often and a loop runs ten times. */
+/* Instructions an invocation executes on average, or the words it loads from and stores to the
+ * stack, when every branch goes either way equally often and a loop runs ten times. */
 static double
-g2_path_cost(bi_context *ctx)
+g2_path_sum(bi_context *ctx, bool tls)
 {
    double *freq = calloc(ctx->num_blocks, sizeof(*freq));
    double cost = 0;
@@ -7165,7 +7166,7 @@ g2_path_cost(bi_context *ctx)
          f *= 10;
 
       bi_foreach_instr_in_block(block, I)
-         cost += I->op != BI_OPCODE_NOP ? f : 0;
+         cost += tls ? f * va_direct_tls_words(I) : I->op != BI_OPCODE_NOP ? f : 0;
 
       const unsigned nr_succ = !!block->successors[0] + !!block->successors[1];
       bi_foreach_successor(block, succ) {
@@ -7177,6 +7178,19 @@ g2_path_cost(bi_context *ctx)
 
    free(freq);
    return cost;
+}
+
+static double
+g2_path_cost(bi_context *ctx)
+{
+   return g2_path_sum(ctx, false);
+}
+
+/* 0 for a shader that does not spill */
+static double
+g2_tls_words(bi_context *ctx)
+{
+   return ctx->spills || ctx->fills ? g2_path_sum(ctx, true) : 0;
 }
 
 /* Whether to keep the variant that computes loop invariant values in front of the loop. What
@@ -7206,12 +7220,12 @@ g2_very_long(bi_context *ctx)
 
 /* gcm_nir: the same shader with value numbering turned on in global code
  * motion, or NULL. Merging equal values from sibling blocks makes them live across more of the
- * shader, which on some shaders costs a register step or new spills. */
-void
-bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
-                       const struct pan_compile_inputs *inputs,
-                       struct util_dynarray *binary, struct pan_shader_info *info,
-                       enum bi_idvs_mode idvs)
+ * shader, which on some shaders costs a register step or new spills. reg_cap: 0, or the most
+ * registers the shader may have. Returns g2_tls_words(). */
+static double
+g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
+                   const struct pan_compile_inputs *inputs, struct util_dynarray *binary,
+                   struct pan_shader_info *info, enum bi_idvs_mode idvs, unsigned reg_cap)
 {
    unsigned offset = binary->size;
 
@@ -7221,7 +7235,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
     * rasterizer discard.
     */
    if ((offset == 0) && (idvs == BI_IDVS_VARYING))
-      return;
+      return 0;
 
    /* Software invariant: Only a secondary shader can appear at a nonzero
     * offset, to keep the ABI simple. */
@@ -7234,7 +7248,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
    const unsigned slack = g2_ssa_slack();
    bi_context *ctx =
       bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 0, slack,
-                             slack ? 4 : 0, 0, UINT_MAX);
+                             slack ? 4 : 0, reg_cap, UINT_MAX);
 
    /* Loads sent together need their registers together. A spill costs the round trips the
     * schedule saves, so then compile without it. */
@@ -7249,7 +7263,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
       *info = info_before;
       binary->size = offset;
       ctx = bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, lat_off, slack,
-                                   slack ? 4 : 0, 0, UINT_MAX);
+                                   slack ? 4 : 0, reg_cap, UINT_MAX);
    }
 
    /* One pass over a shader this long takes seconds, and whatever it draws is missing until it
@@ -7264,7 +7278,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
    if (ctx->g2_lcra_gave_up && ctx->arch >= 15 && pan_g2_spill()) {
       /* The slack only does something where the shader spills in SSA form */
       const bool slack_matters =
-         ctx->g2_demand > BI_MAX_REGS || (bifrost_debug & BIFROST_DBG_SPILL);
+         ctx->g2_demand > (reg_cap ? reg_cap : BI_MAX_REGS) || (bifrost_debug & BIFROST_DBG_SPILL);
 
       for (unsigned more = 4; more <= 28 && slack_matters; more += 4) {
          ctx = g2_try_slack(ctx, nir, inputs, binary, info, stats, idvs, offset, &info_before,
@@ -7282,7 +7296,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
       ralloc_free(ctx);
       *info = info_before;
       binary->size = offset;
-      ctx = bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, lat_off, 0, 0, 0,
+      ctx = bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, lat_off, 0, 0, reg_cap,
                                    UINT_MAX);
    }
 
@@ -7301,7 +7315,8 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
          bi_context *other =
             bi_compile_variant_nir(gcm_nir, inputs, binary, info, stats, idvs,
                                    ctx->g2_sched_mode, ctx->g2_ssa_slack,
-                                   ctx->g2_ssa_slack ? 4 : 0, 0, ctx->spills + ctx->fills);
+                                   ctx->g2_ssa_slack ? 4 : 0, reg_cap,
+                                   ctx->spills + ctx->fills);
          keep = !other->g2_lcra_gave_up &&
                 other->spills + other->fills <= ctx->spills + ctx->fills &&
                 other->info.work_reg_count <= ctx->info.work_reg_count &&
@@ -7360,7 +7375,8 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
          bi_context *other =
             bi_compile_variant_nir(sunk, inputs, binary, info, stats, idvs,
                                    ctx->g2_sched_mode | ctx->g2_lat_off, ctx->g2_ssa_slack,
-                                   ctx->g2_ssa_slack ? 4 : 0, 0, ctx->spills + ctx->fills);
+                                   ctx->g2_ssa_slack ? 4 : 0, reg_cap,
+                                   ctx->spills + ctx->fills);
          keep = !other->g2_lcra_gave_up &&
                 other->spills + other->fills <= ctx->spills + ctx->fills &&
                 other->spill_cost <= ctx->spill_cost &&
@@ -7405,7 +7421,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
          bi_context *other =
             bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs,
                                    1 | ctx->g2_lat_off,
-                                   ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0, 0,
+                                   ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0, reg_cap,
                                    ctx->spills + ctx->fills);
          /* stats points into info */
          const struct valhall_stats *was =
@@ -7434,7 +7450,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
       }
    }
 
-   const unsigned tight = retry ? pan_g2_ra_tight() : 0;
+   const unsigned tight = retry && !reg_cap ? pan_g2_ra_tight() : 0;
    /* The other pre-RA schedule sometimes needs one register step less (and sometimes one
     * more): compile both and keep the one with fewer registers. */
    if (tight && ctx->arch >= 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
@@ -7450,7 +7466,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
          bi_context *other =
             bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs,
                                    1 | ctx->g2_lat_off,
-                                   ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0, 0,
+                                   ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0, reg_cap,
                                    ctx->spills + ctx->fills);
          if (!other->g2_lcra_gave_up &&
              other->info.work_reg_count < ctx->info.work_reg_count &&
@@ -7504,7 +7520,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
        ((mesa_shader_stage_is_compute(ctx->stage) && (pan_g2_latency() & BITFIELD_BIT(5))) ||
         (ctx->stage == MESA_SHADER_FRAGMENT && (pan_g2_latency() & BITFIELD_BIT(6))))) {
       const unsigned regs = ctx->info.work_reg_count;
-      const unsigned step = regs <= 32 ? 32 : regs <= 48 ? 48 : 64;
+      const unsigned step = regs <= 32 ? 32 : regs <= 48 ? 48 : MAX2(regs, BI_MAX_REGS);
       const size_t end = binary->size;
       void *first = malloc(end - offset);
 
@@ -7551,7 +7567,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
    }
 
    if (retry && ctx->arch == 15 && ctx->stage == MESA_SHADER_COMPUTE &&
-       ctx->g2_ssa_slack && ctx->g2_demand > BI_MAX_REGS &&
+       ctx->g2_ssa_slack && ctx->g2_demand > (reg_cap ? reg_cap : BI_MAX_REGS) &&
        ctx->g2_lcra_iters <= 1 && ctx->spills && ctx->fills &&
        (pan_g2_spill() & 2))
       ctx = g2_try_slack(ctx, nir, inputs, binary, info, stats, idvs, offset, &info_before,
@@ -7591,7 +7607,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
 
    /* A register is preloaded <==> it is live before the first block */
    bi_block *first_block = list_first_entry(&ctx->blocks, bi_block, link);
-   uint64_t preload = first_block->reg_live_in;
+   uint64_t preload = (uint64_t)first_block->reg_live_in;
 
    /* If multisampling is used with a blend shader, the blend shader needs
     * to access the sample coverage mask in r60 and the sample ID in r61.
@@ -7664,8 +7680,59 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
       bi_pack_valhall(ctx, binary);
    }
 
+   const double words = g2_tls_words(ctx);
    ralloc_free(ctx);
    ralloc_free(sunk);
+   return words;
+}
+
+/* PAN_G2_MAX_REGS: a fragment shader that spills is compiled again with 80 and 96 registers.
+ * With more of them fewer threads fit in a core, so each step up has to be worth it. */
+void
+bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
+                       const struct pan_compile_inputs *inputs,
+                       struct util_dynarray *binary, struct pan_shader_info *info,
+                       enum bi_idvs_mode idvs)
+{
+   const unsigned offset = binary->size;
+   const struct pan_shader_info info_before = *info;
+   const double all = g2_compile_variant(nir, gcm_nir, loop_hoist, inputs, binary, info, idvs, 0);
+
+   if (inputs->arch != 15 || nir->info.stage != MESA_SHADER_FRAGMENT || nir->info.internal ||
+       inputs->is_blend || !all)
+      return;
+
+   const double least = all * pan_g2_regs_gain() / 100;
+   double words = all;
+
+   for (unsigned regs = 80; regs <= pan_g2_max_regs() && words && words >= least; regs += 16) {
+      const size_t size = binary->size - offset;
+      void *first = malloc(size);
+      if (!first)
+         return;
+
+      memcpy(first, (const uint8_t *)binary->data + offset, size);
+      const struct pan_shader_info info_first = *info;
+
+      *info = info_before;
+      binary->size = offset;
+      const double left =
+         g2_compile_variant(nir, gcm_nir, loop_hoist, inputs, binary, info, idvs, regs);
+      const bool keep = pan_g2_high_regs_first() || (left < words && words - left >= least);
+
+      if (getenv("PAN_G2_RA_STATS"))
+         fprintf(stderr, "REGS_STEP regs=%u declared=%u words=%.1f:%.1f of %.1f keep=%u\n", regs,
+                 info->work_reg_count, words, left, all, keep);
+
+      if (keep) {
+         words = left;
+      } else {
+         *info = info_first;
+         binary->size = offset;
+         memcpy(util_dynarray_grow_bytes(binary, 1, size), first, size);
+      }
+      free(first);
+   }
 }
 
 void

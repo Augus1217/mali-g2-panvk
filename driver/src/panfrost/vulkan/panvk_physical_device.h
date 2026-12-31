@@ -32,6 +32,9 @@ struct panvk_instance;
 struct panvk_physical_device {
    struct vk_physical_device vk;
 
+   /* What panvk_big_stack.h's wrappers call. */
+   struct vk_physical_device_dispatch_table stack_next;
+
    struct {
       struct pan_kmod_dev *dev;
    } kmod;

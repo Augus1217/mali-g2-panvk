@@ -32,6 +32,7 @@ void va_mark_last(bi_context *ctx);
 void va_gather_hsr_info(bi_context *ctx, struct pan_shader_info *info);
 uint64_t va_pack_instr(const bi_instr *I, unsigned arch);
 bool va_v15_encode_from_valhall(uint64_t word, uint64_t *out);
+bool va_v15_encode_registers(uint64_t word, uint64_t high, uint64_t *out);
 unsigned va_v15_compute_preload_reg(unsigned reg);
 uint64_t va_v15_compute_preload_mask(uint64_t preload);
 bool va_v15_preload_direct(const bi_context *ctx);
@@ -119,7 +120,7 @@ struct va_stats {
    /** Counts per pipe */
    unsigned fma, cvt, sfu, v, ls, t;
    /** Mask of registers used */
-   uint64_t reg_mask;
+   bi_regmask reg_mask;
    /** number of uniform registers used */
    unsigned nr_fau_uniforms;
 };

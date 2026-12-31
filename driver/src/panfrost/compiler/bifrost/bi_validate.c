@@ -44,7 +44,7 @@ static bool
 bi_validate_preload(bi_context *ctx)
 {
    bool start = true;
-   uint64_t preloaded = 0;
+   bi_regmask preloaded = 0;
 
    bi_foreach_block(ctx, block) {
       bi_foreach_instr_in_block(block, I) {
@@ -71,10 +71,10 @@ bi_validate_preload(bi_context *ctx)
          if (is_preload) {
             unsigned r = I->src[0].value;
 
-            if (preloaded & BITFIELD64_BIT(r))
+            if (preloaded & BI_REG_BIT(r))
                return false;
 
-            preloaded |= BITFIELD64_BIT(r);
+            preloaded |= BI_REG_BIT(r);
          }
       }
 

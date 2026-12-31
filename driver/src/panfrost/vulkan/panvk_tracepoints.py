@@ -174,6 +174,12 @@ def define_tracepoints():
                 var='group_size_z',
                 c_format='%u',
             ),
+            # XXH32 of the compute binary, as in the diagnostics' "dispatch ... sh="
+            Arg(
+                type='uint32_t',
+                var='shader',
+                c_format='0x%08x',
+            ),
         ],
     )
 

@@ -8,6 +8,7 @@
 #include "panvk_mempool.h"
 #include "panvk_priv_bo.h"
 
+#include "kmod/kbase_kmod.h"
 #include "kmod/pan_kmod.h"
 
 #include "util/u_debug.h"
@@ -21,9 +22,24 @@ panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool)
    list_for_each_entry_safe(struct panvk_priv_bo, bo, &bo_pool->free_bos,
                             node) {
       list_del(&bo->node);
+      panvk_g2_ledger_idle(-(int64_t)pan_kmod_bo_size(bo->bo));
       panvk_priv_bo_unref(bo);
    }
    simple_mtx_unlock(&bo_pool->lock);
+}
+
+/* The BOs of list go to the free list of bo_pool. */
+static void
+panvk_bo_pool_return(struct panvk_bo_pool *bo_pool, struct list_head *list)
+{
+   if (unlikely(pan_kmod_kbase_mem_ledger())) {
+      list_for_each_entry(struct panvk_priv_bo, bo, list, node)
+         panvk_g2_ledger_idle(pan_kmod_bo_size(bo->bo));
+   }
+   simple_mtx_lock(&bo_pool->lock);
+   list_splicetail(list, &bo_pool->free_bos);
+   simple_mtx_unlock(&bo_pool->lock);
+   list_inithead(list);
 }
 
 /* Knockoff u_upload_mgr. Uploads wherever we left off, allocating new entries
@@ -54,6 +70,7 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
          bo = list_first_entry(&pool->bo_pool->free_bos, struct panvk_priv_bo,
                                node);
          list_del(&bo->node);
+         panvk_g2_ledger_idle(-(int64_t)pan_kmod_bo_size(bo->bo));
       }
       simple_mtx_unlock(&pool->bo_pool->lock);
    }
@@ -68,6 +85,7 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
             if (picked_bo_sz >= bo_sz) {
                bo = pooled_bo;
                list_del(&bo->node);
+               panvk_g2_ledger_idle(-(int64_t)picked_bo_sz);
                break;
             }
          }
@@ -82,8 +100,9 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
           * fragment/vertex+tiler pools separate.
           */
          VkResult result =
-            panvk_priv_bo_create(pool->dev, bo_sz, pool->props.create_flags,
-                                 VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &bo);
+            panvk_priv_bo_create_for(pool->dev, pool->props.use, bo_sz,
+                                     pool->props.create_flags,
+                                     VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &bo);
 
          /* Pool allocations are indirect, meaning there's no VkResult returned
           * and no way for the caller to know why the device memory allocation
@@ -249,10 +268,7 @@ panvk_pool_reset(struct panvk_pool *pool)
    pool->maps_dirty = false;
 
    if (pool->bo_pool) {
-      simple_mtx_lock(&pool->bo_pool->lock);
-      list_splicetail(&pool->bos, &pool->bo_pool->free_bos);
-      simple_mtx_unlock(&pool->bo_pool->lock);
-      list_inithead(&pool->bos);
+      panvk_bo_pool_return(pool->bo_pool, &pool->bos);
    } else {
       list_for_each_entry_safe(struct panvk_priv_bo, bo, &pool->bos, node) {
          list_del(&bo->node);
@@ -261,10 +277,7 @@ panvk_pool_reset(struct panvk_pool *pool)
    }
 
    if (pool->big_bo_pool) {
-      simple_mtx_lock(&pool->big_bo_pool->lock);
-      list_splicetail(&pool->big_bos, &pool->big_bo_pool->free_bos);
-      simple_mtx_unlock(&pool->big_bo_pool->lock);
-      list_inithead(&pool->big_bos);
+      panvk_bo_pool_return(pool->big_bo_pool, &pool->big_bos);
    } else {
       list_for_each_entry_safe(struct panvk_priv_bo, bo, &pool->big_bos, node) {
          list_del(&bo->node);

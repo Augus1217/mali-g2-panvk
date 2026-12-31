@@ -73,7 +73,7 @@ struct lcra_graph {
 
 struct lcra_state {
    unsigned node_count;
-   uint64_t *affinity;
+   bi_regmask *affinity;
    struct lcra_graph *graph;
 
    /* The nodes with a solution are the ones below `solved` and these */
@@ -93,6 +93,8 @@ struct lcra_state {
     * there are none. */
    unsigned *hint_start;
    bool hint_affinity;
+   /* For tests (PAN_G2_MAX_REGS bit 0): r64 and up first */
+   bool high_first;
    bool hint_room;
 
    /* PAN_G2_ISEL bit 9: the register each node should get so that the value it feeds, down
@@ -176,14 +178,14 @@ lcra_add_node_interference(struct lcra_graph *g, unsigned i, unsigned cmask_i,
       lcra_add_constraint(g, i, j, lcra_constraint(cmask_j, cmask_i));
 }
 
-static inline uint64_t
+static inline bi_regmask
 lcra_blocked(nodearray_value constraint, unsigned reg)
 {
    if (reg == ~0u)
       return 0;
 
    return reg < 7 ? constraint >> (7 - reg)
-                  : (uint64_t)constraint << (reg - 7);
+                  : (bi_regmask)constraint << (reg - 7);
 }
 
 static void
@@ -195,11 +197,11 @@ lcra_fix(struct lcra_state *l, unsigned node, unsigned reg)
    l->solutions[node] = reg;
 }
 
-static uint64_t
+static bi_regmask
 lcra_noninterfering(const struct lcra_state *l, unsigned node)
 {
    nodearray *row = &l->graph->linear[node];
-   uint64_t blocked = 0;
+   bi_regmask blocked = 0;
 
    if (nodearray_is_sparse(row)) {
       nodearray_sparse_foreach(row, elem) {
@@ -239,9 +241,9 @@ lcra_interferes_at(const struct lcra_state *l, unsigned i, unsigned j, signed de
 }
 
 static bool
-lcra_try_hint(struct lcra_state *l, unsigned node, uint64_t available, signed reg)
+lcra_try_hint(struct lcra_state *l, unsigned node, bi_regmask available, signed reg)
 {
-   if (reg < 0 || reg >= 64 || !(available & BITFIELD64_BIT(reg)))
+   if (reg < 0 || reg >= BI_NUM_REGS || !(available & BI_REG_BIT(reg)))
       return false;
 
    l->solutions[node] = reg;
@@ -255,7 +257,7 @@ lcra_try_hint(struct lcra_state *l, unsigned node, uint64_t available, signed re
  * loads, stores, blending) land next to each other before the vector itself
  * is placed. */
 static bool
-lcra_solve_hinted(struct lcra_state *l, unsigned node, uint64_t available)
+lcra_solve_hinted(struct lcra_state *l, unsigned node, bi_regmask available)
 {
    for (unsigned h = l->hint_start[node]; h < l->hint_start[node + 1]; ++h) {
       unsigned p = l->hints[h].partner;
@@ -294,12 +296,12 @@ lcra_solve_hinted(struct lcra_state *l, unsigned node, uint64_t available)
          if (l->solutions[p] != ~0 || !l->affinity[p] || lcra_interferes_at(l, node, p, delta))
             continue;
 
-         const uint64_t room = l->affinity[p] & lcra_noninterfering(l, p);
-         const uint64_t regs =
+         const bi_regmask room = l->affinity[p] & lcra_noninterfering(l, p);
+         const bi_regmask regs =
             available & (delta >= 0 ? room << delta : room >> -delta);
 
          if (regs) {
-            l->solutions[node] = ffsll(regs) - 1;
+            l->solutions[node] = bi_regs_ffs(regs) - 1;
             return true;
          }
       }
@@ -315,10 +317,10 @@ lcra_solve_hinted(struct lcra_state *l, unsigned node, uint64_t available)
          if (l->solutions[p] != ~0 || l->affinity[p] == l->affinity[node])
             continue;
 
-         u_foreach_bit64(r, available) {
+         bi_foreach_reg(r, available) {
             signed preg = (signed)r - l->hints[h].delta;
-            if (preg < 0 || preg >= 64 ||
-                !(l->affinity[p] & BITFIELD64_BIT(preg)))
+            if (preg < 0 || preg >= BI_NUM_REGS ||
+                !(l->affinity[p] & BI_REG_BIT(preg)))
                continue;
             l->solutions[node] = r;
             return true;
@@ -332,6 +334,20 @@ lcra_solve_hinted(struct lcra_state *l, unsigned node, uint64_t available)
 static bool
 lcra_solve(struct lcra_state *l, bool hinted)
 {
+   /* Pairs and vectors while there is room for them, a different place each */
+   for (unsigned node = 0, n = 0; l->high_first && node < l->node_count; ++node) {
+      if (l->solutions[node] != ~0 || (l->affinity[node] & ~BI_REGS_EVEN))
+         continue;
+
+      const bi_regmask high =
+         l->affinity[node] & lcra_noninterfering(l, node) & ~bi_reg_mask(64);
+      const bi_regmask later = high & ~bi_reg_mask(64 + n * 4 % 32);
+      if (high) {
+         lcra_fix(l, node, bi_regs_ffs(later ? later : high) - 1);
+         n++;
+      }
+   }
+
    for (unsigned step = 0; step < l->node_count; ++step) {
       l->solved = step;
 
@@ -340,11 +356,14 @@ lcra_solve(struct lcra_state *l, bool hinted)
       if (l->affinity[step] == 0)
          continue;
 
-      uint64_t available = l->affinity[step] & lcra_noninterfering(l, step);
+      bi_regmask available = l->affinity[step] & lcra_noninterfering(l, step);
       if (!available) {
          l->spill_node = step;
          return false;
       }
+
+      if (l->high_first && available >> 64)
+         available &= ~bi_reg_mask(64);
 
       if (hinted && l->pref && l->pref[step] >= 0 &&
           lcra_try_hint(l, step, available, l->pref[step]))
@@ -353,7 +372,7 @@ lcra_solve(struct lcra_state *l, bool hinted)
       if (hinted && l->hint_start && lcra_solve_hinted(l, step, available))
          continue;
 
-      l->solutions[step] = ffsll(available) - 1;
+      l->solutions[step] = bi_regs_ffs(available) - 1;
    }
 
    return true;
@@ -622,36 +641,33 @@ bi_compute_liveness_ra(bi_context *ctx, struct bi_ra_liveness *liveness)
  * the union over i < n of (B - i), where subtraction is defined elementwise
  * and corresponds to a shift of the entire bitset.
  *
- * EVEN_BITS_MASK is an affinity mask for aligned register pairs. Interpreted
- * as a bit set, it is { x : 0 <= x < 64 if x is even }
+ * BI_REGS_EVEN is an affinity mask for aligned register pairs. Interpreted
+ * as a bit set, it is { x : x is even }
  */
 
-#define EVEN_BITS_MASK (0x5555555555555555ull)
-
-static uint64_t
-bi_make_affinity(uint64_t clobber, unsigned count, bool split_file, unsigned arch,
+static bi_regmask
+bi_make_affinity(bi_regmask clobber, unsigned count, bool split_file, unsigned arch,
                  unsigned reg_end)
 {
-   uint64_t clobbered = 0;
+   bi_regmask clobbered = 0;
 
    for (unsigned i = 0; i < count; ++i)
       clobbered |= (clobber >> i);
 
    if (split_file && arch >= 15) {
       if (count > 1)
-         clobbered |= BITFIELD64_MASK(count - 1) << (32 - (count - 1));
-      return ~(clobbered | (BITFIELD64_MASK(32) << 32));
+         clobbered |= bi_reg_mask(count - 1) << (32 - (count - 1));
+      return ~clobbered & bi_reg_mask(32);
    }
 
    /* A vector built one word at a time comes with count 1 and its offset shifted in by the
     * caller: the registers past a smaller limit have to be taken, or it hangs over the end. */
-   if (reg_end < 64)
-      clobbered |= ~BITFIELD64_MASK(reg_end);
+   clobbered |= ~bi_reg_mask(reg_end);
 
    /* Don't allocate past the end of the register file */
    if (count > 1) {
       unsigned excess = count - 1;
-      uint64_t mask = BITFIELD_MASK(excess);
+      bi_regmask mask = BITFIELD_MASK(excess);
       clobbered |= mask << (reg_end - excess);
 
       if (split_file)
@@ -660,7 +676,7 @@ bi_make_affinity(uint64_t clobber, unsigned count, bool split_file, unsigned arc
 
    /* Don't allocate the middle if we split out the middle */
    if (split_file)
-      clobbered |= BITFIELD64_MASK(32) << 16;
+      clobbered |= bi_reg_mask(32) << 16;
 
    /* We can use a register iff it's not clobberred */
    return ~clobbered;
@@ -796,10 +812,10 @@ bi_compute_affinity(bi_context *ctx, struct lcra_state *l, unsigned reg_limit)
 
    /* The default affinity keeps nodes from starting at r1. A vector that starts at r0, or a
     * word written at an offset, has to stay off it too. */
-   const uint64_t reserved = g2_keeps_sample_id(ctx) ? BITFIELD64_BIT(1) : 0;
+   const bi_regmask reserved = g2_keeps_sample_id(ctx) ? BI_REG_BIT(1) : 0;
 
    bi_foreach_block_rev(ctx, block) {
-      uint64_t preload_live = block->reg_live_out;
+      bi_regmask preload_live = block->reg_live_out;
 
       bi_foreach_instr_in_block_rev(block, ins) {
          bi_foreach_dest(ins, d) {
@@ -811,12 +827,12 @@ bi_compute_affinity(bi_context *ctx, struct lcra_state *l, unsigned reg_limit)
              * offset, so we shift right. */
             unsigned count = bi_count_write_registers(ins, d);
             unsigned offset = ins->dest[d].offset;
-            uint64_t affinity =
+            bi_regmask affinity =
                bi_make_affinity(preload_live | reserved, count, split_file, ctx->arch,
                                 reg_end) >> offset;
             /* Valhall needs >= 64-bit staging writes to be pair-aligned */
             if (aligned_sr && (count >= 2 || offset))
-               affinity &= EVEN_BITS_MASK;
+               affinity &= BI_REGS_EVEN;
 
             l->affinity[ins->dest[d].value] &= affinity;
          }
@@ -825,11 +841,18 @@ bi_compute_affinity(bi_context *ctx, struct lcra_state *l, unsigned reg_limit)
          if (aligned_sr) {
             bi_foreach_ssa_src(ins, s) {
                if (bi_count_read_registers(ins, s) >= 2)
-                  l->affinity[ins->src[s].value] &= EVEN_BITS_MASK;
+                  l->affinity[ins->src[s].value] &= BI_REGS_EVEN;
                else if (s < valhall_opcodes[ins->op].nr_srcs &&
                         va_src_info(ins->op, s).size > VA_SIZE_32)
-                  l->affinity[ins->src[s].value] &= EVEN_BITS_MASK;
+                  l->affinity[ins->src[s].value] &= BI_REGS_EVEN;
             }
+         }
+
+         /* No shader of the vendor's was seen with these reading a register past r63 */
+         if (reg_limit > 64 && (ins->op == BI_OPCODE_ATEST || ins->op == BI_OPCODE_BLEND ||
+                                ins->op == BI_OPCODE_ZS_EMIT)) {
+            bi_foreach_ssa_src(ins, s)
+               l->affinity[ins->src[s].value] &= bi_reg_mask(60);
          }
 
          preload_live = bi_postra_liveness_ins(preload_live, ins);
@@ -838,14 +861,14 @@ bi_compute_affinity(bi_context *ctx, struct lcra_state *l, unsigned reg_limit)
 
    if (!ctx->inputs->is_blend) {
       /* Blend shaders might clobber r0-r15, blend link reg. */
-      uint64_t clobber =
-         BITFIELD64_MASK(16) |
-         BITFIELD64_BIT(bi_preload_reg(BI_PRELOAD_BLEND_LINK, ctx->arch));
+      bi_regmask clobber =
+         bi_reg_mask(16) |
+         BI_REG_BIT(bi_preload_reg(BI_PRELOAD_BLEND_LINK, ctx->arch));
 
       /* With PAN_G2_PRELOAD_DIRECT the coverage and sample registers are r0 and r1,
        * and blend shaders leave them alone (see bi_allocate_registers). */
       if (ctx->arch >= 15 && pan_g2_preload_direct())
-         clobber &= ~BITFIELD64_MASK(2);
+         clobber &= ~bi_reg_mask(2);
 
       for (unsigned i = 0; i < l->node_count; ++i) {
          if (l->graph->live_at_blend[i])
@@ -864,11 +887,11 @@ bi_allocate_registers(bi_context *ctx, struct lcra_graph *graph, bool *success,
     * occupancy also can access R48-R63. At half occupancy they can access
     * the whole file. */
 
-   uint64_t default_affinity =
-      ctx->inputs->is_blend ? BITFIELD64_MASK(16)
-      : reg_limit != 32     ? BITFIELD64_MASK(reg_limit)
-      : ctx->arch >= 15     ? BITFIELD64_MASK(32)
-                  : (BITFIELD64_MASK(16) | (BITFIELD64_MASK(16) << 48));
+   bi_regmask default_affinity =
+      ctx->inputs->is_blend ? bi_reg_mask(16)
+      : reg_limit != 32     ? bi_reg_mask(reg_limit)
+      : ctx->arch >= 15     ? bi_reg_mask(32)
+                  : (bi_reg_mask(16) | (bi_reg_mask(16) << 48));
 
    /* PAN_G2_PRELOAD_DIRECT: a blend shader may run after any BLEND and reads the coverage
     * from r0 and the sample ID from r1. Blend shaders never write either, and fragment
@@ -877,12 +900,12 @@ bi_allocate_registers(bi_context *ctx, struct lcra_graph *graph, bool *success,
    const bool g2_direct = ctx->arch >= 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
                           pan_g2_preload_direct();
    if (g2_direct)
-      default_affinity &= ctx->inputs->is_blend ? ~BITFIELD64_MASK(2)
-                                                : ~BITFIELD64_BIT(1);
+      default_affinity &= ctx->inputs->is_blend ? ~bi_reg_mask(2)
+                                                : ~BI_REG_BIT(1);
 
    /* To test spilling, mimic a small register file */
    if (bifrost_debug & BIFROST_DBG_SPILL && !ctx->inputs->is_blend && (bifrost_debug & BIFROST_DBG_NOSSARA))
-      default_affinity &= BITFIELD64_MASK(48) << 8;
+      default_affinity &= bi_reg_mask(48) << 8;
 
    bi_foreach_instr_global(ctx, ins) {
       bi_foreach_dest(ins, d)
@@ -950,19 +973,19 @@ bi_allocate_registers(bi_context *ctx, struct lcra_graph *graph, bool *success,
       if (l->solutions[node] != ~0)
          continue;
 
-      uint64_t affinity = l->affinity[node];
+      bi_regmask affinity = l->affinity[node];
 
       if (ctx->inputs->is_blend) {
          /* We're allowed to coalesce the moves to these */
          affinity |=
-            BITFIELD64_BIT(bi_preload_reg(BI_PRELOAD_BLEND_LINK, ctx->arch));
-         affinity |= BITFIELD64_BIT(
+            BI_REG_BIT(bi_preload_reg(BI_PRELOAD_BLEND_LINK, ctx->arch));
+         affinity |= BI_REG_BIT(
             bi_preload_reg(BI_PRELOAD_CUMULATIVE_COVERAGE, ctx->arch));
       }
 
       /* Try to coalesce */
-      if ((affinity & BITFIELD64_BIT(reg)) &&
-          (lcra_noninterfering(l, node) & BITFIELD64_BIT(reg)))
+      if ((affinity & BI_REG_BIT(reg)) &&
+          (lcra_noninterfering(l, node) & BI_REG_BIT(reg)))
          lcra_fix(l, node, reg);
    }
 
@@ -985,6 +1008,7 @@ bi_allocate_registers(bi_context *ctx, struct lcra_graph *graph, bool *success,
    }
 
    l->hint_affinity = ctx->arch >= 15 && (pan_g2_isel() & 64);
+   l->high_first = reg_limit > 64 && pan_g2_high_regs_first();
    l->hint_room = ctx->arch == 15 && (pan_g2_isel2() & BITFIELD_BIT(15));
 
    if (hint_count) {
@@ -1039,7 +1063,8 @@ bi_allocate_registers(bi_context *ctx, struct lcra_graph *graph, bool *success,
             bi_index src = I->src[0];
             int q = p + (int)d.offset - (int)src.offset;
 
-            if (bi_is_ssa(src) && l->pref[src.value] < 0 && q >= 0 && q < 64)
+            if (bi_is_ssa(src) && l->pref[src.value] < 0 && q >= 0 &&
+                q < MAX2(reg_limit, BI_MAX_REGS))
                l->pref[src.value] = q;
             continue;
          }
@@ -2037,7 +2062,7 @@ static bool
 g2_forward_saved_fill(bi_block *block, bi_instr *load, unsigned reg)
 {
    const unsigned dst = load->dest[0].value;
-   const uint64_t bit = BITFIELD64_BIT(dst);
+   const bi_regmask bit = BI_REG_BIT(dst);
    bi_index *uses[8];
    unsigned count = 0, distance = 0;
 
@@ -2087,7 +2112,7 @@ struct g2_slot_live {
 };
 
 static uint64_t
-g2_slot_registers(bi_context *ctx, uint64_t slots, uint64_t available[64])
+g2_slot_registers(bi_context *ctx, uint64_t slots, bi_regmask available[64])
 {
    struct g2_slot_live *live = calloc(ctx->num_blocks, sizeof(*live));
    if (!live)
@@ -2127,11 +2152,11 @@ g2_slot_registers(bi_context *ctx, uint64_t slots, uint64_t available[64])
    bi_postra_liveness(ctx);
    bi_foreach_block(ctx, block) {
       uint64_t active = live[block->index].out & slots;
-      uint64_t regs = block->reg_live_out;
+      bi_regmask regs = block->reg_live_out;
       bi_foreach_instr_in_block_rev(block, I) {
          uint64_t slot = va_direct_tls_words(I) == 1 ?
                             (BITFIELD64_BIT(I->byte_offset / 4) & slots) : 0;
-         uint64_t busy = regs | bi_instr_read_mask(I, false) | bi_instr_write_mask(I);
+         bi_regmask busy = regs | bi_instr_read_mask(I, false) | bi_instr_write_mask(I);
          u_foreach_bit64(s, active | slot)
             available[s] &= ~busy;
          regs = bi_postra_liveness_ins(regs, I);
@@ -2147,8 +2172,8 @@ g2_keep_spills_in_registers(bi_context *ctx, unsigned bytes)
 {
    bi_block *entry = bi_start_block(&ctx->blocks);
    const bool local = pan_g2_spill() & BITFIELD_BIT(4);
-   uint64_t free_regs = UINT64_MAX << 48;
-   uint64_t available[64];
+   bi_regmask free_regs = bi_reg_mask(16) << 48;
+   bi_regmask available[64];
    uint64_t stored = 0, blocked = 0;
    unsigned reads[64] = {0};
    unsigned regs[64] = {0};
@@ -2216,8 +2241,8 @@ g2_keep_spills_in_registers(bi_context *ctx, unsigned bytes)
       }
       if (!score)
          break;
-      regs[best] = ffsll(available[best] & free_regs) - 1;
-      free_regs &= ~BITFIELD64_BIT(regs[best]);
+      regs[best] = bi_regs_ffs(available[best] & free_regs) - 1;
+      free_regs &= ~BI_REG_BIT(regs[best]);
       changed = true;
       slots &= ~BITFIELD64_BIT(best);
    }
@@ -2347,7 +2372,11 @@ bi_register_allocate(bi_context *ctx)
             UNREACHABLE("Blend shaders may not spill");
 
          /* g2_try_slack() goes up to 30; a register cap can be as low as 16. */
-         bi_spill_ssa(ctx, regs_to_use - MIN2(ctx->g2_ssa_slack, regs_to_use / 2));
+         const unsigned k = regs_to_use - MIN2(ctx->g2_ssa_slack, regs_to_use / 2);
+         bi_spill_ssa(ctx, k);
+         if (ctx->arch == 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
+             !ctx->nir->info.internal && (pan_g2_spill() & BITFIELD_BIT(14)))
+            bi_sink_spills(ctx, k);
          spill_count += bi_lower_spill(ctx, spill_count);
 
          /* By default, we use packed TLS addressing on Valhall.
@@ -2412,8 +2441,21 @@ bi_register_allocate(bi_context *ctx)
       }
    }
 
-   /* Otherwise, use the register file and spill until we succeed */
    const unsigned reg_limit = ctx->g2_reg_cap ? ctx->g2_reg_cap : BI_MAX_REGS;
+
+   /* PAN_G2_MAX_REGS: another schedule than the one that spilled may still fit */
+   if (!success && reg_limit > BI_MAX_REGS) {
+      l = bi_allocate_registers(ctx, &graph, &success, BI_MAX_REGS);
+
+      if (success) {
+         ctx->info.work_reg_count = BI_MAX_REGS;
+      } else {
+         lcra_free(l);
+         l = NULL;
+      }
+   }
+
+   /* Otherwise, use the register file and spill until we succeed */
    while (!success && ((iter_count++) < max_iters)) {
       l = bi_allocate_registers(ctx, &graph, &success, reg_limit);
 

@@ -16,6 +16,7 @@
 #include "drm-uapi/panthor_drm.h"
 
 #include "vk_cmd_enqueue_entrypoints.h"
+#include "panvk_big_stack.h"
 #include "panvk_g2_pgo.h"
 #include "panvk_descriptor_set.h"
 #include "panvk_g2_rec.h"
@@ -90,6 +91,7 @@ panvk_device_init_mempools(struct panvk_device *dev)
          panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_WB_MMAP),
       .slab_size = 64 * 1024,
       .label = "Device RW cached memory pool",
+      .use = PANVK_G2_LEDGER_OBJECT,
       .owns_bos = false,
       .needs_locking = true,
       .prealloc = false,
@@ -102,6 +104,7 @@ panvk_device_init_mempools(struct panvk_device *dev)
          panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_GPU_UNCACHED),
       .slab_size = 64 * 1024,
       .label = "Device RW uncached memory pool",
+      .use = PANVK_G2_LEDGER_OBJECT,
       .owns_bos = false,
       .needs_locking = true,
       .prealloc = false,
@@ -114,6 +117,7 @@ panvk_device_init_mempools(struct panvk_device *dev)
          dev, PAN_KMOD_BO_FLAG_EXECUTABLE | PAN_KMOD_BO_FLAG_WB_MMAP),
       .slab_size = 64 * 1024,
       .label = "Device executable memory pool (shaders)",
+      .use = PANVK_G2_LEDGER_SHADER,
       .owns_bos = false,
       .needs_locking = true,
       .prealloc = false,
@@ -146,12 +150,15 @@ panvk_device_init_poly_heap_inner(struct panvk_device *dev)
 {
 #if PAN_ARCH >= 10
    uint32_t flags = PAN_KMOD_BO_FLAG_NO_MMAP;
+   /* panthor cannot do it. */
+   if ((panvk_g2_mem_save() & 2) && pan_kmod_dev_is_kbase(dev->kmod.dev))
+      flags |= PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT;
 #else
    uint32_t flags = PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT;
 #endif
 
-   VkResult result = panvk_priv_bo_create(
-      dev, PANVK_POLY_HEAP_SIZE, flags, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE,
+   VkResult result = panvk_priv_bo_create_for(
+      dev, PANVK_G2_LEDGER_POLY, PANVK_POLY_HEAP_SIZE, flags, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE,
       &dev->poly_heap.buffer);
    if (result != VK_SUCCESS) {
       return result;
@@ -904,6 +911,8 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
       device->desc_order = calloc(1, sizeof(*device->desc_order));
       panvk_g2_pgo_init();
    }
+   /* Last, around the recorder's: its thread has a stack of its own and calls the functions themselves. */
+   panvk_big_stack_wrap_device(&device->vk.dispatch_table, &device->stack_next);
    *pDevice = panvk_device_to_handle(device);
    if (PAN_ARCH == 15)
       panvk_g2_trace("device ready");
@@ -1044,6 +1053,7 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
    if (device->debug.decode_ctx)
       pandecode_destroy_context(device->debug.decode_ctx);
 
+   panvk_g2_ledger_report("device gone");
    pan_kmod_dev_destroy(device->kmod.dev);
    vk_device_finish(&device->vk);
    vk_free(&device->vk.alloc, device);

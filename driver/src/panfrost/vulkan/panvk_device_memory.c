@@ -462,6 +462,8 @@ panvk_AllocateMemory(VkDevice _device,
 
    p_atomic_add(&physical_device->memory.heap_used,
                 (uint64_t)pan_kmod_bo_size(mem->bo));
+   if (!mem->vk.host_ptr && !(mem->bo->flags & PAN_KMOD_BO_FLAG_IMPORTED))
+      panvk_g2_ledger_add(PANVK_G2_LEDGER_APP, pan_kmod_bo_size(mem->bo));
 
    if (pan_kmod_bo_size(mem->bo) >= (1 << 20) && panvk_g2_log_alloc())
       mesa_logi("panvk-alloc: mem +%" PRIu64 " type %u%s, app total %" PRIu64
@@ -517,6 +519,8 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
 
    p_atomic_add(&physical_device->memory.heap_used,
                 -((int64_t)pan_kmod_bo_size(mem->bo)));
+   if (!mem->vk.host_ptr && !(mem->bo->flags & PAN_KMOD_BO_FLAG_IMPORTED))
+      panvk_g2_ledger_add(PANVK_G2_LEDGER_APP, -(int64_t)pan_kmod_bo_size(mem->bo));
 
    if (pan_kmod_bo_size(mem->bo) >= (1 << 20) && panvk_g2_log_alloc())
       mesa_logi("panvk-alloc: mem -%" PRIu64 ", app total %" PRIu64 " MiB",

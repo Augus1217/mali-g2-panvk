@@ -27,6 +27,7 @@
 
 #include "pan_trace.h"
 
+#include "panvk_big_stack.h"
 #include "panvk_entrypoints.h"
 #include "panvk_g2_framegen.h"
 #include "panvk_g2_trace.h"
@@ -297,10 +298,10 @@ panvk_init_dri_options(struct panvk_instance *instance)
                            });
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
-                     const VkAllocationCallbacks *pAllocator,
-                     VkInstance *pInstance)
+static VkResult
+create_instance(const VkInstanceCreateInfo *pCreateInfo,
+                const VkAllocationCallbacks *pAllocator, VkInstance *pInstance,
+                const void *caller)
 {
    struct panvk_instance *instance;
    VkResult result;
@@ -309,8 +310,9 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
 
    panvk_app_conf();
    panvk_debug_init();
+   panvk_big_stack_init();
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
-   panvk_g2_framegen_hook_loader(__builtin_extract_return_addr(__builtin_return_address(0)));
+   panvk_g2_framegen_hook_loader(caller);
 #endif
    if (panvk_g2_diagnostics)
       pan_trace_init();
@@ -346,6 +348,8 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       vk_free(pAllocator, instance);
       return panvk_error(NULL, result);
    }
+   panvk_big_stack_wrap_instance(&instance->vk.dispatch_table,
+                                 &instance->stack_next);
 
    panvk_init_dri_options(instance);
 
@@ -374,6 +378,38 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    *pInstance = panvk_instance_to_handle(instance);
 
    return VK_SUCCESS;
+}
+
+struct create_instance_args {
+   const VkInstanceCreateInfo *info;
+   const VkAllocationCallbacks *alloc;
+   VkInstance *instance;
+   const void *caller;
+   VkResult result;
+};
+
+static void
+run_create_instance(void *data)
+{
+   struct create_instance_args *a = data;
+   a->result = create_instance(a->info, a->alloc, a->instance, a->caller);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+                     const VkAllocationCallbacks *pAllocator,
+                     VkInstance *pInstance)
+{
+   struct create_instance_args a = {
+      .info = pCreateInfo,
+      .alloc = pAllocator,
+      .instance = pInstance,
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+      .caller = __builtin_extract_return_addr(__builtin_return_address(0)),
+#endif
+   };
+   panvk_big_stack_run(run_create_instance, &a);
+   return a.result;
 }
 
 VKAPI_ATTR void VKAPI_CALL

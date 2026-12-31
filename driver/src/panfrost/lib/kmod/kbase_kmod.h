@@ -109,6 +109,10 @@ enum pan_kmod_kbase_lat {
    PAN_KMOD_KBASE_LAT_CSFWAITS,  /* waits for a submission of a group that had to sleep */
    PAN_KMOD_KBASE_LAT_CSFWAIT_NS,
    PAN_KMOD_KBASE_LAT_POLLHITS,  /* fence waits that saw the sync file themselves (WAIT_POLL) */
+   PAN_KMOD_KBASE_LAT_RINGS,     /* queues told about new work by their doorbell */
+   PAN_KMOD_KBASE_LAT_KICKS,     /* and by the ioctl */
+   PAN_KMOD_KBASE_LAT_REKICKS,   /* idle queues found with work behind a doorbell */
+   PAN_KMOD_KBASE_LAT_IDLE_FLUSH_SKIPS, /* queues signaled without work that skipped the flush */
    /* Times the GPU had finished everything it was given, from timestamps the rings write around
     * each submission. */
    PAN_KMOD_KBASE_GAP_SUBS,       /* submissions with timestamps */
@@ -120,6 +124,20 @@ enum pan_kmod_kbase_lat {
    PAN_KMOD_KBASE_GAP_AFTER_NS,   /* and from the wakeup to the next submission */
    PAN_KMOD_KBASE_GAP_HIST,       /* gaps below 0.1, 0.5, 2 ms and longer: 4 counts, 4 sums */
    PAN_KMOD_KBASE_GAP_HIST_LAST = PAN_KMOD_KBASE_GAP_HIST + 7,
+   /* The handed-over part of the gaps: until the first queue's ring got there, its waits for the
+    * same group and sync files, and the rest up to the start (other queues, flush). */
+   PAN_KMOD_KBASE_GAP_PICKUP_NS,
+   PAN_KMOD_KBASE_GAP_OWNWAIT_NS,
+   PAN_KMOD_KBASE_GAP_PRE_NS,
+   /* The handed-over part by the gap's length, as in GAP_HIST: 4 sums. */
+   PAN_KMOD_KBASE_GAP_LATE_HIST,
+   PAN_KMOD_KBASE_GAP_LATE_HIST_LAST = PAN_KMOD_KBASE_GAP_LATE_HIST + 3,
+   /* Keep-awake (pan_kmod_kbase_csf_keep_awake): submissions it followed, those it skipped for a
+    * full queue, and what the GPU reported: loops that ran and the nanoseconds they spun. */
+   PAN_KMOD_KBASE_LAT_AWAKE_SUBS,
+   PAN_KMOD_KBASE_LAT_AWAKE_SKIPS,
+   PAN_KMOD_KBASE_LAT_AWAKE_RUNS,
+   PAN_KMOD_KBASE_LAT_AWAKE_NS,
    PAN_KMOD_KBASE_LAT_COUNT,
 };
 void pan_kmod_kbase_lat_stats(uint64_t out[PAN_KMOD_KBASE_LAT_COUNT]);
@@ -140,6 +158,31 @@ unsigned pan_kmod_kbase_sync_csf_split(uint32_t *handles, unsigned count, const 
  * both its GPU and CPU address (CPU read-only). 0 on failure. */
 uint64_t pan_kmod_kbase_bo_map_repeated(struct pan_kmod_bo *bo, unsigned count, uint64_t align);
 void pan_kmod_kbase_unmap_repeated(struct pan_kmod_bo *bo, uint64_t va, unsigned count);
+
+/* PANVK_G2_MEM_LEDGER: what this process got from kbase through this backend, by kind. */
+enum pan_kmod_kbase_mem_kind {
+   PAN_KMOD_KBASE_MEM_BUFFER, /* committed whole */
+   PAN_KMOD_KBASE_MEM_GROW,   /* committed as the GPU faults on it */
+   PAN_KMOD_KBASE_MEM_EXEC,
+   PAN_KMOD_KBASE_MEM_QUEUE,  /* rings, seqnos, the deferred vertex shading buffer */
+   PAN_KMOD_KBASE_MEM_TILER,  /* chunks of the tiler heaps, which the kernel adds */
+   /* The kinds from here on are not kbase's pages. */
+   PAN_KMOD_KBASE_MEM_EXPORT, /* from a dma-buf heap */
+   PAN_KMOD_KBASE_MEM_IMPORT, /* dma-bufs of others */
+   PAN_KMOD_KBASE_MEM_HOST,   /* the application's own pages */
+   PAN_KMOD_KBASE_MEM_KINDS,
+};
+struct pan_kmod_kbase_mem {
+   uint64_t bytes;    /* committed */
+   uint64_t reserved; /* what it can grow to; the same but for GROW */
+   uint64_t count;
+};
+/* The option: 0 off, seconds between two reports, below 0 a report at every submission. */
+int64_t pan_kmod_kbase_mem_ledger(void);
+/* Asks the kernel for the commit of growing memory. peak: the most bytes of kbase's pages at once, with
+ * growing memory as of the last call. */
+void pan_kmod_kbase_mem_stats(struct pan_kmod_kbase_mem out[PAN_KMOD_KBASE_MEM_KINDS],
+                              uint64_t *peak);
 
 /* ---- CSF (Valhall 2nd gen and later: command stream frontend, kbase UAPI 1.x) -------------- */
 
@@ -199,6 +242,19 @@ struct pan_kmod_kbase_cs_call {
    bool flush;
    bool signal_before;
 };
+
+/* Whether submissions from now on tell a queue the firmware still runs about new work by its
+ * doorbell, instead of having the kernel do it. */
+void pan_kmod_kbase_csf_use_doorbell(bool use);
+/* 1 (the default): every queue a submission signals flushes the caches first. 0: only those with
+ * work of their own in it. 2 (pricing only, unsafe): none. */
+void pan_kmod_kbase_csf_idle_flush(int flush);
+/* Groups made while this is set get one more queue of their own, which submissions use while
+ * pan_kmod_kbase_csf_keep_awake(us) has us > 0: once every queue the submission signals is past
+ * it, that queue runs a loop on the command frontend for up to us microseconds, or until the next
+ * submission is handed over, so the GPU is not idle in between and does not power down. */
+void pan_kmod_kbase_csf_keep_awake_queue(bool want);
+void pan_kmod_kbase_csf_keep_awake(uint32_t us);
 
 /* Writes the calls into the rings in order, then a completion signal on every queue that has a
  * call or is in signal_queue_mask, and kicks them. done runs on the kmod's event thread once all

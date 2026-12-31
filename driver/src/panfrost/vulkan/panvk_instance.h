@@ -49,6 +49,9 @@ extern uint64_t panvk_debug;
 struct panvk_instance {
    struct vk_instance vk;
 
+   /* What panvk_big_stack.h's wrappers call. */
+   struct vk_instance_dispatch_table stack_next;
+
    uint32_t api_version;
 
    struct panvk_drirc drirc;

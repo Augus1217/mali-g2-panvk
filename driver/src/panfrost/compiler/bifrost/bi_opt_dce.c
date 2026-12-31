@@ -61,14 +61,14 @@ bi_opt_dce(bi_context *ctx, bool partial)
 
 /* Post-RA liveness-based dead code analysis to clean up results of bundling */
 
-uint64_t MUST_CHECK
-bi_postra_liveness_ins(uint64_t live, bi_instr *ins)
+bi_regmask MUST_CHECK
+bi_postra_liveness_ins(bi_regmask live, bi_instr *ins)
 {
    bi_foreach_dest(ins, d) {
       if (ins->dest[d].type == BI_INDEX_REGISTER) {
          unsigned nr = bi_count_write_registers(ins, d);
          unsigned reg = ins->dest[d].value;
-         live &= ~(BITFIELD64_MASK(nr) << reg);
+         live &= ~(bi_reg_mask(nr) << reg);
       }
    }
 
@@ -76,7 +76,7 @@ bi_postra_liveness_ins(uint64_t live, bi_instr *ins)
       if (ins->src[s].type == BI_INDEX_REGISTER) {
          unsigned nr = bi_count_read_registers(ins, s);
          unsigned reg = ins->src[s].value;
-         live |= (BITFIELD64_MASK(nr) << reg);
+         live |= (bi_reg_mask(nr) << reg);
       }
    }
 
@@ -89,7 +89,7 @@ bi_postra_liveness_block(bi_block *blk)
    bi_foreach_successor(blk, succ)
       blk->reg_live_out |= succ->reg_live_in;
 
-   uint64_t live = blk->reg_live_out;
+   bi_regmask live = blk->reg_live_out;
 
    bi_foreach_instr_in_block_rev(blk, ins)
       live = bi_postra_liveness_ins(live, ins);
@@ -139,7 +139,7 @@ bi_opt_dce_post_ra(bi_context *ctx)
    bi_postra_liveness(ctx);
 
    bi_foreach_block_rev(ctx, block) {
-      uint64_t live = block->reg_live_out;
+      bi_regmask live = block->reg_live_out;
 
       bi_foreach_instr_in_block_rev(block, ins) {
          if (ins->op == BI_OPCODE_DTSEL_IMM)
@@ -151,7 +151,7 @@ bi_opt_dce_post_ra(bi_context *ctx)
 
             unsigned nr = bi_count_write_registers(ins, d);
             unsigned reg = ins->dest[d].value;
-            uint64_t mask = (BITFIELD64_MASK(nr) << reg);
+            bi_regmask mask = (bi_reg_mask(nr) << reg);
             bool cullable = (ins->op != BI_OPCODE_BLEND);
             cullable &= !bi_get_opcode_props(ins)->sr_write;
 

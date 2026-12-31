@@ -13,6 +13,7 @@
 
 #include "genxml/gen_macros.h"
 
+#include "panvk_big_stack.h"
 #include "panvk_cmd_buffer.h"
 #include "panvk_descriptor_set_layout.h"
 #include "panvk_device.h"
@@ -3622,6 +3623,34 @@ shader_ftz_mode(struct panvk_shader_variant *shader)
 }
 #endif
 
+#if PAN_ARCH == 15
+/* PANVK_G2_FS_TLS_WARPS (debug.mesa.panvk.g2.fs.tls.warps): fragment programs that spill keep at
+ * most this many warps in flight per core (16 to 64), so that their thread storage stays in the L2
+ * cache instead of going out to memory and back. 0 is off, and a program made with it off has no
+ * limited descriptors for the live value to pick. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_fs_tls_warps, "PANVK_G2_FS_TLS_WARPS", 0)
+
+/* warps per core of each descriptor, 0 for no limit */
+static const uint16_t panvk_g2_warp_levels[PANVK_G2_WARP_LEVELS] = {0, 64, 48, 32, 24, 16};
+
+unsigned
+panvk_per_arch(g2_fs_warp_level)(void)
+{
+   if (likely(debug_get_option_g2_fs_tls_warps() <= 0))
+      return 0;
+
+   const int64_t warps = panvk_g2_live(PANVK_G2_LIVE_FS_TLS_WARPS, debug_get_option_g2_fs_tls_warps());
+
+   if (warps <= 0)
+      return 0;
+   for (unsigned i = 1; i < PANVK_G2_WARP_LEVELS; i++) {
+      if (warps >= panvk_g2_warp_levels[i])
+         return i;
+   }
+   return PANVK_G2_WARP_LEVELS - 1;
+}
+#endif
+
 static VkResult
 panvk_shader_upload(struct panvk_device *dev,
                     struct panvk_shader_variant *shader,
@@ -3714,32 +3743,44 @@ panvk_shader_upload(struct panvk_device *dev,
    }
 #else
    if (shader->info.stage != MESA_SHADER_VERTEX) {
-      shader->spd = panvk_pool_alloc_desc(&dev->mempools.rw, SHADER_PROGRAM);
+      unsigned spd_count = 1;
+#if PAN_ARCH == 15
+      shader->g2_warp_spds = shader->info.stage == MESA_SHADER_FRAGMENT &&
+                             shader->info.tls_size && debug_get_option_g2_fs_tls_warps() > 0;
+      if (shader->g2_warp_spds)
+         spd_count = PANVK_G2_WARP_LEVELS;
+#endif
+      shader->spd = panvk_pool_alloc_desc_array(&dev->mempools.rw, spd_count, SHADER_PROGRAM);
       if (!panvk_priv_mem_check_alloc(shader->spd))
          return panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
-      panvk_priv_mem_write_desc(shader->spd, 0, SHADER_PROGRAM, cfg) {
-         cfg.stage = pan_shader_stage(&shader->info);
+      for (unsigned i = 0; i < spd_count; i++) {
+         panvk_priv_mem_write_desc(shader->spd, i * pan_size(SHADER_PROGRAM), SHADER_PROGRAM, cfg) {
+            cfg.stage = pan_shader_stage(&shader->info);
 
-         if (cfg.stage == MALI_SHADER_STAGE_FRAGMENT)
-            cfg.fragment_coverage_bitmask_type = MALI_COVERAGE_BITMASK_TYPE_GL;
+            if (cfg.stage == MALI_SHADER_STAGE_FRAGMENT)
+               cfg.fragment_coverage_bitmask_type = MALI_COVERAGE_BITMASK_TYPE_GL;
 #if PAN_ARCH < 12
-         else if (cfg.stage == MALI_SHADER_STAGE_VERTEX)
-            cfg.vertex_warp_limit = MALI_WARP_LIMIT_HALF;
+            else if (cfg.stage == MALI_SHADER_STAGE_VERTEX)
+               cfg.vertex_warp_limit = MALI_WARP_LIMIT_HALF;
 #endif
 
-         unsigned g2_regs = shader->info.work_reg_count;
-         /* Measurement only: declare at least this many registers per thread for fragment
-          * shaders, to time the same binary at a lower occupancy. Rounding up is safe. */
-         if (cfg.stage == MALI_SHADER_STAGE_FRAGMENT)
-            g2_regs = MAX2(g2_regs, debug_get_num_option("PANVK_G2_FS_REGS_MIN", 0));
-         cfg.register_allocation = pan_register_allocation(g2_regs);
-         cfg.binary = panvk_shader_variant_get_dev_addr(shader);
-         cfg.preload.r48_r63 = (shader->info.preload >> (PAN_ARCH >= 15 ? 0 : 48));
-         cfg.flush_to_zero_mode = shader_ftz_mode(shader);
+            unsigned g2_regs = shader->info.work_reg_count;
+            /* Measurement only: declare at least this many registers per thread for fragment
+             * shaders, to time the same binary at a lower occupancy. Rounding up is safe. */
+            if (cfg.stage == MALI_SHADER_STAGE_FRAGMENT)
+               g2_regs = MAX2(g2_regs, debug_get_num_option("PANVK_G2_FS_REGS_MIN", 0));
+            cfg.register_allocation = pan_register_allocation(g2_regs);
+            cfg.binary = panvk_shader_variant_get_dev_addr(shader);
+            cfg.preload.r48_r63 = (shader->info.preload >> (PAN_ARCH >= 15 ? 0 : 48));
+            cfg.flush_to_zero_mode = shader_ftz_mode(shader);
 
-         if (cfg.stage == MALI_SHADER_STAGE_FRAGMENT)
-            cfg.requires_helper_threads = shader->info.contains_barrier;
+            if (cfg.stage == MALI_SHADER_STAGE_FRAGMENT)
+               cfg.requires_helper_threads = shader->info.contains_barrier;
+#if PAN_ARCH == 15
+            cfg.max_warps = panvk_g2_warp_levels[i];
+#endif
+         }
       }
 
 #if PAN_ARCH == 15
@@ -6586,15 +6627,28 @@ build_polygon_mode_gs(bool points)
    return nir;
 }
 
+struct polygon_gs_job {
+   struct panvk_device *dev;
+   bool points;
+};
+
+static void
+compile_polygon_mode_gs(void *data)
+{
+   const struct polygon_gs_job *job = data;
+   struct panvk_shader *shader;
+   if (panvk_per_arch(create_shader)(job->dev, build_polygon_mode_gs(job->points),
+                                     &shader) == VK_SUCCESS)
+      job->dev->polygon_gs.shader[job->points] = &shader->vk;
+}
+
 struct panvk_shader *
 panvk_per_arch(polygon_mode_gs)(struct panvk_device *dev, bool points)
 {
    simple_mtx_lock(&dev->polygon_gs.lock);
    if (!dev->polygon_gs.shader[points]) {
-      struct panvk_shader *shader;
-      if (panvk_per_arch(create_shader)(dev, build_polygon_mode_gs(points), &shader) ==
-          VK_SUCCESS)
-         dev->polygon_gs.shader[points] = &shader->vk;
+      struct polygon_gs_job job = {dev, points};
+      panvk_big_stack_run(compile_polygon_mode_gs, &job);
    }
    simple_mtx_unlock(&dev->polygon_gs.lock);
 

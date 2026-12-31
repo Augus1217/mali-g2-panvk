@@ -128,6 +128,9 @@ struct panvk_device {
 
    struct vk_device_dispatch_table cmd_dispatch;
 
+   /* What panvk_big_stack.h's wrappers call. */
+   struct vk_device_dispatch_table stack_next;
+
    /* PANVK_G2_RECORD_THREAD, NULL without it. */
    struct panvk_g2_rec *g2_rec;
    bool g2_queue_reuse;

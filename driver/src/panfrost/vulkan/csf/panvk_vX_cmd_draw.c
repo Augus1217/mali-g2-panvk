@@ -18,6 +18,7 @@
 
 #include "drm-uapi/panthor_drm.h"
 
+#include "panvk_big_stack.h"
 #include "panvk_buffer.h"
 #include "panvk_cmd_alloc.h"
 #include "panvk_cmd_buffer.h"
@@ -355,12 +356,11 @@ g2_defer_empty_clear(struct panvk_cmd_buffer *cmdbuf)
    return true;
 }
 
-void
-panvk_per_arch(g2_flush_pending_clear)(struct panvk_cmd_buffer *cmdbuf)
+static void
+g2_do_pending_clear(void *data)
 {
+   struct panvk_cmd_buffer *cmdbuf = data;
    struct panvk_image *img = cmdbuf->state.g2_pending_clear.img;
-   if (!img)
-      return;
 
    cmdbuf->state.g2_pending_clear.img = NULL;
    VkClearColorValue color;
@@ -380,6 +380,13 @@ panvk_per_arch(g2_flush_pending_clear)(struct panvk_cmd_buffer *cmdbuf)
                                       panvk_image_to_handle(img),
                                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &color, 1, &range);
    cmdbuf->state.g2_pending_clear.flushing = false;
+}
+
+void
+panvk_per_arch(g2_flush_pending_clear)(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (cmdbuf->state.g2_pending_clear.img)
+      panvk_big_stack_run(g2_do_pending_clear, cmdbuf);
 }
 
 void
@@ -3526,6 +3533,18 @@ prepare_vs(struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
+static uint64_t
+fs_spd_addr(const struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_variant *fs)
+{
+   uint64_t addr = panvk_priv_mem_dev_addr(fs->spd);
+
+#if PAN_ARCH == 15
+   if (unlikely(fs->g2_warp_spds))
+      addr += cmdbuf->state.g2_fs_warp_level * pan_size(SHADER_PROGRAM);
+#endif
+   return addr;
+}
+
 static void
 prepare_fs(struct panvk_cmd_buffer *cmdbuf,
            const struct panvk_shader_variant *fs)
@@ -3540,7 +3559,7 @@ prepare_fs(struct panvk_cmd_buffer *cmdbuf,
                       fs ? fs_desc_state->res_table : 0);
       if (fs_user_dirty(cmdbuf))
          cs_move64_to(b, cs_sr_reg64(b, IDVS, FRAGMENT_SPD),
-                      fs ? panvk_priv_mem_dev_addr(fs->spd) : 0);
+                      fs ? fs_spd_addr(cmdbuf, fs) : 0);
    }
 }
 
@@ -5130,7 +5149,9 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
                  dyn_gfx_state_dirty(cmdbuf, DS_STENCIL_WRITE_MASK) ||
                  dyn_gfx_state_dirty(cmdbuf, CB_BLEND_ENABLES) ||
                  dyn_gfx_state_dirty(cmdbuf, CB_BLEND_EQUATIONS) ||
-                 dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS);
+                 dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||
+                 dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP_ENABLE) ||
+                 dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP);
 #endif
    bool dcd0_dirty =
       dyn_gfx_state_dirty(cmdbuf, RS_RASTERIZER_DISCARD_ENABLE) ||
@@ -5158,6 +5179,8 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
       dyn_gfx_state_dirty(cmdbuf, CB_BLEND_ENABLES) ||
       dyn_gfx_state_dirty(cmdbuf, CB_BLEND_EQUATIONS) ||
       dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||
+      dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP_ENABLE) ||
+      dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP) ||
       /* line mode needs primitive topology */
       dyn_gfx_state_dirty(cmdbuf, IA_PRIMITIVE_TOPOLOGY) ||
       dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP) ||
@@ -10049,7 +10072,7 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
 #if PAN_ARCH >= 12
          if (fs) {
             cfg.fragment_resources = cmdbuf->state.gfx.fs.desc.res_table;
-            cfg.fragment_shader = panvk_priv_mem_dev_addr(fs->spd);
+            cfg.fragment_shader = fs_spd_addr(cmdbuf, fs);
             cfg.thread_storage = cmdbuf->state.gfx.tsd;
             cfg.fragment_fau.pointer = cmdbuf->state.gfx.fs.push_uniforms;
             cfg.fragment_fau.count = fs->fau.total_count;

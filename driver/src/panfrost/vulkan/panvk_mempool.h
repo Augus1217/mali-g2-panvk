@@ -41,6 +41,9 @@ struct panvk_pool_properties {
    /* Label for created BOs */
    const char *label;
 
+   /* What PANVK_G2_MEM_LEDGER counts them as */
+   enum panvk_g2_ledger_use use;
+
    /* When false, BOs allocated by the pool are not retained by the pool
     * when they leave the transient_bo field. */
    bool owns_bos;

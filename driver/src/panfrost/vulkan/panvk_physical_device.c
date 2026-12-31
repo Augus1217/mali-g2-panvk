@@ -42,6 +42,7 @@
 #include "vk_util.h"
 
 #include "panvk_android.h"
+#include "panvk_big_stack.h"
 #include "panvk_bc_emu.h"
 #include "panvk_device.h"
 #include "panvk_entrypoints.h"
@@ -551,7 +552,7 @@ panvk_shared_option(const char *name)
 {
    static const char *const ok[] = {
       "PANVK_G2_FRAMEGEN", "PANVK_G2_LSFG_FLOW", "PANVK_G2_HUD", "PANVK_G2_HUD_POS", "PANVK_G2_HUD_SIZE",
-      "PANVK_G2_FPS_LIMIT", "PANVK_G2_REFRESH", "PANVK_G2_ANISO", "PANVK_G2_EARLY_ZS",
+      "PANVK_G2_FPS_LIMIT", "PANVK_G2_REFRESH", "PANVK_G2_ANISO", "PANVK_G2_EARLY_ZS", "PANVK_G2_PREWAKE",
    };
    for (unsigned i = 0; i < ARRAY_SIZE(ok); i++) {
       if (!strcmp(name, ok[i]))
@@ -825,6 +826,8 @@ panvk_physical_device_init(struct panvk_physical_device *device,
 
    if (result != VK_SUCCESS)
       goto fail;
+   panvk_big_stack_wrap_physical_device(&device->vk.dispatch_table,
+                                        &device->stack_next);
 
    /* initialize disk cache after vk_physical_device_init */
    init_shader_caches(device, instance);

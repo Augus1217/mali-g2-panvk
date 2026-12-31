@@ -2,6 +2,12 @@
 
 [简体中文](CHANGELOG.zh-CN.md)
 
+## [0.1.0-preview.6](../../releases/tag/v0.1.0-preview.6) - 2026-12-31
+
+- Fixed Hades closing at startup in Peanuts Native.
+- Fixed drawing with logic operations (logicOp) losing what was drawn before.
+- The driver uses less memory.
+
 ## [0.1.0-preview.5](../../releases/tag/v0.1.0-preview.5) - 2026-12-30
 
 - New frame generation mode in Android apps: Frayxel 2×, by [shiquc](https://github.com/shiquc/Frayxel-Frame-Generation).

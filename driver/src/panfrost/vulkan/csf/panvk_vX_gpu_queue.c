@@ -47,6 +47,11 @@
 #define GROUP_PRIORITY_DEFAULT 3
 #endif
 DEBUG_GET_ONCE_NUM_OPTION(kbase_group_priority, "PANVK_KBASE_GROUP_PRIORITY", GROUP_PRIORITY_DEFAULT)
+/* PANVK_G2_PREWAKE=<us> (default 0, off): queues made with it non-zero get one more kbase queue
+ * of their own, which after each submission keeps the GPU busy for up to that many microseconds
+ * or until the next submission is handed over, so a short gap does not let it power down. Live
+ * slot 15 changes the microseconds (0: not at all) while a queue made with it runs. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_prewake, "PANVK_G2_PREWAKE", 0)
 
 #define MIN_DESC_TRACEBUF_SIZE (128 * 1024)
 #define DEFAULT_DESC_TRACEBUF_SIZE (2 * 1024 * 1024)
@@ -100,6 +105,8 @@ finish_render_desc_ringbuf(struct panvk_gpu_queue *queue)
       assert(!ret);
    }
 
+   if (ringbuf->bo)
+      panvk_g2_ledger_add(PANVK_G2_LEDGER_RING, -(int64_t)pan_kmod_bo_size(ringbuf->bo));
    pan_kmod_bo_put(ringbuf->bo);
 }
 
@@ -130,6 +137,7 @@ init_render_desc_ringbuf(struct panvk_gpu_queue *queue)
    if (!ringbuf->bo)
       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                           "Failed to create a descriptor ring buffer context");
+   panvk_g2_ledger_add(PANVK_G2_LEDGER_RING, pan_kmod_bo_size(ringbuf->bo));
 
    if (!(flags & PAN_KMOD_BO_FLAG_NO_MMAP)) {
       ringbuf->addr.host = pan_kmod_bo_mmap(ringbuf->bo, PROT_READ | PROT_WRITE,
@@ -784,6 +792,7 @@ create_group(struct panvk_gpu_queue *queue,
       };
       const int64_t prio_override = debug_get_option_kbase_group_priority();
       const bool raise = prio_override == 3 && !asked && is_display_server(dev);
+      pan_kmod_kbase_csf_keep_awake_queue(debug_get_option_g2_prewake() > 0);
       if (prio_override == 3 && !asked && presents_for_itself(dev))
          group_priority = PANTHOR_GROUP_PRIORITY_LOW;
       /* The kernel may refuse high, so try it first and then go on as usual. */
@@ -1605,6 +1614,13 @@ panvk_kbase_csf_done(void *data, bool ok)
  * application overlap with the recording of the next. -2: a signalling submission waits for the
  * previous signalling one. Negative otherwise: no limit. */
 DEBUG_GET_ONCE_NUM_OPTION(kbase_max_inflight, "PANVK_KBASE_MAX_INFLIGHT", 2)
+/* PANVK_KBASE_DOORBELL (default 0): 1 tells the firmware about new work through the queue's
+ * doorbell page while the queue is active, 0 always through the kernel (CS_QUEUE_KICK). */
+DEBUG_GET_ONCE_BOOL_OPTION(kbase_doorbell, "PANVK_KBASE_DOORBELL", false)
+/* PANVK_KBASE_IDLE_FLUSH (default 1): 0 lets the subqueues a submission gives no work skip the
+ * cache flush ahead of their completion signal (live slot 14). 2, for pricing only and unsafe: no
+ * subqueue flushes there. */
+DEBUG_GET_ONCE_NUM_OPTION(kbase_idle_flush, "PANVK_KBASE_IDLE_FLUSH", 1)
 /* PANVK_KBASE_INFLIGHT_FRAMES=<n> (default 2, 0 off): count the in-flight
  * limit in frames. The limit becomes n times the number of submissions the previous frame made
  * (frames end where an image goes back to the window), never below PANVK_KBASE_MAX_INFLIGHT and
@@ -1871,7 +1887,8 @@ g2_submit_stats(uint64_t enter_ns, uint64_t exit_ns, uint64_t blocked_ns, uint64
          pan_kmod_kbase_lat_stats(lat);
       panvk_g2_trace("latstat per_s waits=%.0f wait_ms=%.2f hops=%.0f hop_us=%.0f max_hop_us=%.0f "
                      "evts=%.0f evt_us=%.0f max_evt_us=%.0f csfwaits=%.0f csfwait_ms=%.2f "
-                     "pollhits=%.0f inflight_limit=%u",
+                     "pollhits=%.0f inflight_limit=%u rings=%.0f kicks=%.0f rekicks=%.0f "
+                     "noflush=%.0f awake=%.0f awake_skips=%.0f awake_runs=%.0f awake_ms=%.2f",
                      lat[PAN_KMOD_KBASE_LAT_WAITS] / secs,
                      lat[PAN_KMOD_KBASE_LAT_WAIT_NS] / 1e6 / MAX2(lat[PAN_KMOD_KBASE_LAT_WAITS], 1),
                      lat[PAN_KMOD_KBASE_LAT_HOPS] / secs,
@@ -1881,7 +1898,14 @@ g2_submit_stats(uint64_t enter_ns, uint64_t exit_ns, uint64_t blocked_ns, uint64
                      lat[PAN_KMOD_KBASE_LAT_EVT_MAX] / 1e3, lat[PAN_KMOD_KBASE_LAT_CSFWAITS] / secs,
                      lat[PAN_KMOD_KBASE_LAT_CSFWAIT_NS] / 1e6 /
                         MAX2(lat[PAN_KMOD_KBASE_LAT_CSFWAITS], 1),
-                     lat[PAN_KMOD_KBASE_LAT_POLLHITS] / secs, g2_inflight_limit);
+                     lat[PAN_KMOD_KBASE_LAT_POLLHITS] / secs, g2_inflight_limit,
+                     lat[PAN_KMOD_KBASE_LAT_RINGS] / secs, lat[PAN_KMOD_KBASE_LAT_KICKS] / secs,
+                     lat[PAN_KMOD_KBASE_LAT_REKICKS] / secs,
+                     lat[PAN_KMOD_KBASE_LAT_IDLE_FLUSH_SKIPS] / secs,
+                     lat[PAN_KMOD_KBASE_LAT_AWAKE_SUBS] / secs,
+                     lat[PAN_KMOD_KBASE_LAT_AWAKE_SKIPS] / secs,
+                     lat[PAN_KMOD_KBASE_LAT_AWAKE_RUNS] / secs,
+                     lat[PAN_KMOD_KBASE_LAT_AWAKE_NS] / 1e6 / secs);
       {
          const uint64_t *h = &lat[PAN_KMOD_KBASE_GAP_HIST];
 
@@ -1899,6 +1923,16 @@ g2_submit_stats(uint64_t enter_ns, uint64_t exit_ns, uint64_t blocked_ns, uint64
                         lat[PAN_KMOD_KBASE_GAP_AFTER_NS] / 1e6 / secs, h[0] / secs,
                         h[4] / 1e6 / secs, h[1] / secs, h[5] / 1e6 / secs, h[2] / secs,
                         h[6] / 1e6 / secs, h[3] / secs, h[7] / 1e6 / secs);
+         /* Of the handed-over part: until the first ring got there, its own waits (same group,
+          * sync files), the rest (other subqueues, flush); and by the gap's length. */
+         const uint64_t *lh = &lat[PAN_KMOD_KBASE_GAP_LATE_HIST];
+         /* "gapstat..." so that the trace keeps it with the other statistics. */
+         panvk_g2_trace("gapstat2 split per_s pickup_ms=%.1f ownwait_ms=%.1f pre_ms=%.1f "
+                        "late_by_len=%.1f/%.1f/%.1f/%.1f",
+                        lat[PAN_KMOD_KBASE_GAP_PICKUP_NS] / 1e6 / secs,
+                        lat[PAN_KMOD_KBASE_GAP_OWNWAIT_NS] / 1e6 / secs,
+                        lat[PAN_KMOD_KBASE_GAP_PRE_NS] / 1e6 / secs, lh[0] / 1e6 / secs,
+                        lh[1] / 1e6 / secs, lh[2] / 1e6 / secs, lh[3] / 1e6 / secs);
       }
       last_report = exit_ns;
       n = sig = inside = blocked = between = max_between = max_inside = 0;
@@ -2167,6 +2201,13 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
       return vk_queue_set_lost(&queue->vk, "out of memory submitting");
    }
    unsigned nr_calls = 0;
+
+   pan_kmod_kbase_csf_use_doorbell(
+      panvk_g2_live(PANVK_G2_LIVE_DOORBELL, debug_get_option_kbase_doorbell()));
+   pan_kmod_kbase_csf_idle_flush(
+      panvk_g2_live(PANVK_G2_LIVE_IDLE_FLUSH, debug_get_option_kbase_idle_flush()));
+   pan_kmod_kbase_csf_keep_awake(
+      CLAMP(panvk_g2_live(PANVK_G2_LIVE_PREWAKE, debug_get_option_g2_prewake()), 0, 100000));
 
    /* Resources a subqueue has not asked the firmware for yet come first. */
    for (uint32_t i = 0; i < vk_submit->command_buffer_count; i++) {
@@ -2449,6 +2490,7 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
 #endif
       if (PAN_ARCH == 15 && result != VK_SUCCESS)
          panvk_g2_trace("submit failed result=%d", result);
+      panvk_g2_ledger_tick();
       return result;
    }
 

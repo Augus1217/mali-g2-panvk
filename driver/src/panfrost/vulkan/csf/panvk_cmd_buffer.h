@@ -955,6 +955,10 @@ struct panvk_cmd_buffer {
       /* PANVK_G2_IDVS_EARLY: draws shade their varyings with their positions. */
       bool g2_idvs_early;
       bool g2_idvs_early_hw;
+      /* pixels per tile of small passes, 0 for the usual size (PANVK_G2_SMALL_TILE) */
+      uint32_t g2_small_tile;
+      /* which descriptor of a spilling fragment program (PANVK_G2_FS_TLS_WARPS) */
+      uint32_t g2_fs_warp_level;
       /* PANVK_G2_INV_LAZY: subqueues that have to invalidate the read-only caches before their
        * next shader that reads images. */
       uint32_t g2_inv_owed;
@@ -1185,6 +1189,8 @@ unsigned panvk_per_arch(g2_vt_split)(void);
 unsigned panvk_per_arch(g2_vt_follow_buffers)(void);
 unsigned panvk_per_arch(g2_vt_track)(void);
 unsigned panvk_per_arch(g2_idvs_early)(void);
+uint32_t panvk_per_arch(g2_small_tile)(void);
+unsigned panvk_per_arch(g2_fs_warp_level)(void);
 unsigned panvk_per_arch(g2_vt_async)(void);
 uintptr_t panvk_per_arch(g2_compute_pos)(struct panvk_cmd_buffer *cmdbuf);
 /* Around what the driver records on the compute subqueue for itself and no shader can see. */
@@ -1624,6 +1630,9 @@ void panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
                                   struct panvk_cs_deps deps);
 
 VkResult panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf);
+
+/* How many cores thread stacks (TLS) and workgroup memory (WLS) are allocated for. */
+unsigned panvk_per_arch(local_storage_cores)(const struct panvk_physical_device *phys_dev);
 
 #if PAN_ARCH >= 14
 static inline void

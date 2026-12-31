@@ -16,6 +16,48 @@
 #include "bifrost.h"
 #include "valhall_enums.h"
 
+/* The most registers a program can have: v15 fragment shaders that spill, with PAN_G2_MAX_REGS.
+ * All others get BI_MAX_REGS. */
+#define BI_NUM_REGS 96
+
+/* A set of registers: v15 programs can have more than 64 */
+typedef unsigned __int128 bi_regmask;
+
+#define BI_REG_BIT(r) ((bi_regmask)1 << (r))
+#define BI_REGS_EVEN                                                           \
+   (((bi_regmask)UINT64_C(0x5555555555555555) << 64) |                         \
+    UINT64_C(0x5555555555555555))
+
+/* The first count registers */
+static inline bi_regmask
+bi_reg_mask(unsigned count)
+{
+   return count >= 128 ? ~(bi_regmask)0 : BI_REG_BIT(count) - 1;
+}
+
+/* As ffsll() */
+static inline unsigned
+bi_regs_ffs(bi_regmask mask)
+{
+   const uint64_t lo = (uint64_t)mask, hi = (uint64_t)(mask >> 64);
+
+   return lo ? ffsll(lo) : hi ? 64 + ffsll(hi) : 0;
+}
+
+/* As u_bit_scan64() */
+static inline unsigned
+bi_regs_scan(bi_regmask *mask)
+{
+   const unsigned reg = bi_regs_ffs(*mask) - 1;
+
+   *mask &= *mask - 1;
+   return reg;
+}
+
+#define bi_foreach_reg(r, mask)                                                \
+   for (bi_regmask __regs_##r = (mask); __regs_##r; __regs_##r = 0)            \
+      for (unsigned r; __regs_##r && (r = bi_regs_scan(&__regs_##r), true);)
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -352,7 +394,7 @@ ra_class_for_index(bi_index idx)
 static inline bi_index
 bi_register(unsigned reg)
 {
-   assert(reg < 64);
+   assert(reg < BI_NUM_REGS);
 
    return (bi_index){
       .value = reg,
@@ -982,8 +1024,8 @@ typedef struct {
 /* A model for the state of the scoreboard */
 struct bi_scoreboard_state {
    /** Bitmap of registers read/written by a slot */
-   uint64_t read[BI_NUM_SLOTS];
-   uint64_t write[BI_NUM_SLOTS];
+   bi_regmask read[BI_NUM_SLOTS];
+   bi_regmask write[BI_NUM_SLOTS];
 
    /* Nonregister dependencies present by a slot. store: the part of memory that writes */
    uint8_t varying : BI_NUM_SLOTS;
@@ -1020,7 +1062,7 @@ typedef struct bi_block {
    struct list_head clauses; /* list of bi_clause */
 
    /* Post-RA liveness */
-   uint64_t reg_live_in, reg_live_out;
+   bi_regmask reg_live_in, reg_live_out;
 
    /* Scoreboard state at the start/end of block */
    struct bi_scoreboard_state scoreboard_in, scoreboard_out;
@@ -1301,6 +1343,9 @@ unsigned pan_g2_isel(void);
 unsigned pan_g2_latency(void);
 bool g2_nir_hoist_loads(nir_shader *nir);
 unsigned pan_g2_spill(void);
+unsigned pan_g2_max_regs(void);
+unsigned pan_g2_regs_gain(void);
+bool pan_g2_high_regs_first(void);
 unsigned pan_g2_quad_clper(void);
 
 static inline unsigned
@@ -1832,8 +1877,8 @@ void bi_opt_push_ubo(bi_context *ctx);
 void bi_opt_reorder_push(bi_context *ctx);
 void bi_lower_swizzle(bi_context *ctx);
 void bi_lower_fau(bi_context *ctx);
-uint64_t bi_instr_read_mask(bi_instr *I, bool staging_only);
-uint64_t bi_instr_write_mask(bi_instr *I);
+bi_regmask bi_instr_read_mask(bi_instr *I, bool staging_only);
+bi_regmask bi_instr_write_mask(bi_instr *I);
 void bi_assign_scoreboard(bi_context *ctx);
 void bi_register_allocate(bi_context *ctx);
 bool bi_opt_reuse_tls_fills(bi_context *ctx);
@@ -1885,7 +1930,7 @@ signed bi_liveness_ins_update_ssa(BITSET_WORD *live, const bi_instr *ins);
 unsigned bi_calc_register_demand(bi_context *ctx);
 
 void bi_postra_liveness(bi_context *ctx);
-uint64_t MUST_CHECK bi_postra_liveness_ins(uint64_t live, bi_instr *ins);
+bi_regmask MUST_CHECK bi_postra_liveness_ins(bi_regmask live, bi_instr *ins);
 
 /* Record sizes of SSA values into the provided array. */
 void bi_record_sizes(bi_context *ctx, uint32_t *sizes);
@@ -1900,6 +1945,7 @@ void bi_reindex_ssa(bi_context *ctx);
 
 /* Lower memory operands created during spilling. */
 unsigned bi_lower_spill(bi_context* ctx, uint32_t tls_base);
+unsigned bi_sink_spills(bi_context *ctx, unsigned limit);
 
 /* Layout */
 

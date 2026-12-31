@@ -141,16 +141,16 @@ may_hoist_above_wait(bi_instr *I)
  * the wait, so that the wait can be merged with it.
  */
 static bi_instr *
-find_hoistable_instr(bi_block *block, bi_instr *nop, uint64_t pending_writes)
+find_hoistable_instr(bi_block *block, bi_instr *nop, bi_regmask pending_writes)
 {
-   uint64_t touched = pending_writes;
+   bi_regmask touched = pending_writes;
 
    bi_foreach_instr_in_block_from(block, I, bi_next_op(nop)) {
       if (I->op == BI_OPCODE_BLEND)
          return NULL;
 
       if (may_hoist_above_wait(I)) {
-         uint64_t dest = (uint64_t)bi_writemask(I, 0) << I->dest[0].value;
+         bi_regmask dest = (bi_regmask)bi_writemask(I, 0) << I->dest[0].value;
 
          if (!(dest & touched))
             return I;
@@ -158,14 +158,14 @@ find_hoistable_instr(bi_block *block, bi_instr *nop, uint64_t pending_writes)
 
       bi_foreach_dest(I, d) {
          if (I->dest[d].type == BI_INDEX_REGISTER)
-            touched |= (uint64_t)bi_writemask(I, d) << I->dest[d].value;
+            touched |= (bi_regmask)bi_writemask(I, d) << I->dest[d].value;
       }
 
       bi_foreach_src(I, s) {
          if (I->src[s].type == BI_INDEX_REGISTER) {
             unsigned pos = I->src[s].offset + I->src[s].value;
             unsigned count = bi_count_read_registers(I, s);
-            touched |= BITFIELD64_RANGE(pos, count);
+            touched |= bi_reg_mask(count) << pos;
          }
       }
    }
@@ -182,7 +182,7 @@ merge_waits(bi_block *block)
    /* Keep track of registers that may still be written by a previously
     * issued async instruction.
     */
-   uint64_t pending_writes = 0;
+   bi_regmask pending_writes = 0;
 
    for (unsigned i = 0; i < BI_NUM_SLOTS; ++i)
       pending_writes |= block->scoreboard_in.write[i];
@@ -215,7 +215,7 @@ merge_waits(bi_block *block)
 
          bi_foreach_dest(I, d) {
             if (I->dest[d].type == BI_INDEX_REGISTER)
-               pending_writes |= (uint64_t)bi_writemask(I, d)
+               pending_writes |= (bi_regmask)bi_writemask(I, d)
                                  << I->dest[d].value;
          }
       }

@@ -2,6 +2,12 @@
 
 [English](CHANGELOG.md)
 
+## [0.1.0-preview.6](../../releases/tag/v0.1.0-preview.6) - 2026-12-31
+
+- 修正 Peanuts Native 里 Hades 启动时闪退。
+- 修正部分使用逻辑混合（logicOp）的画面丢失先前内容。
+- 驱动占用的内存更少。
+
 ## [0.1.0-preview.5](../../releases/tag/v0.1.0-preview.5) - 2026-12-30
 
 - Android 应用新增补帧模式 Frayxel 2×，来自 [shiquc](https://github.com/shiquc/Frayxel-Frame-Generation)。

@@ -511,8 +511,9 @@ get_shared_wls(struct panvk_device *dev, uint32_t n, uint32_t size)
    struct panvk_priv_bo *bo = dev->wls.slot[n];
    if (!bo || pan_kmod_bo_size(bo->bo) < size) {
       struct panvk_priv_bo *new_bo;
-      VkResult result = panvk_priv_bo_create(
-         dev, size, panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_NO_MMAP),
+      VkResult result = panvk_priv_bo_create_for(
+         dev, PANVK_G2_LEDGER_WLS, size,
+         panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_NO_MMAP),
          VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &new_bo);
       if (result == VK_SUCCESS) {
          if (bo)
@@ -744,8 +745,7 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
    };
 
    if (tlsinfo.wls.size) {
-      unsigned core_id_range =
-         pan_query_core_id_range(&phys_dev->kmod.dev->props);
+      const unsigned cores = panvk_per_arch(local_storage_cores)(phys_dev);
 
       tlsinfo.wls.instances = pan_calc_wls_instances(
          &cs->cs.local_size, &phys_dev->kmod.dev->props, indirect ? NULL : dim);
@@ -753,12 +753,12 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
       /* At most 1 MiB of WLS per core: past that, the hardware holds
        * workgroups back until an instance is free. Uncapped, a small
        * workgroup with 32 KiB of shared memory asked for 8 MiB per core,
-       * 216 MiB per dispatch on the 27 core IDs of XRing O3. */
+       * 216 MiB per dispatch for the 27 core IDs up to the highest of XRing O3. */
       unsigned max_instances = MAX2((1u << 20) / pan_wls_adjust_size(tlsinfo.wls.size), 1);
       tlsinfo.wls.instances = MIN2(tlsinfo.wls.instances, max_instances);
 
       unsigned wls_total_size = pan_calc_total_wls_size(
-         tlsinfo.wls.size, tlsinfo.wls.instances, core_id_range);
+         tlsinfo.wls.size, tlsinfo.wls.instances, cores);
 
       tlsinfo.wls.ptr = alloc_wls(cmdbuf, wls_total_size);
       if (!tlsinfo.wls.ptr)
@@ -1498,6 +1498,7 @@ panvk_per_arch(CmdDispatchBase)(VkCommandBuffer commandBuffer,
          .group_size_x = shader->cs.local_size.x,
          .group_size_y = shader->cs.local_size.y,
          .group_size_z = shader->cs.local_size.z,
+         .shader = shader->bin_ptr ? _mesa_hash_data(shader->bin_ptr, shader->bin_size) : 0,
       }};
    panvk_per_arch(panvk_instr_end_work_async)(
       PANVK_SUBQUEUE_COMPUTE, cmdbuf, PANVK_INSTR_WORK_TYPE_DISPATCH,

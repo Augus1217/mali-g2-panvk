@@ -1063,8 +1063,8 @@ g2_plain_alloc(struct panvk_device *dev, struct panvk_image *image)
    struct panvk_image_plane *plane = &plain->planes[0];
    const struct pan_image_slice_layout *slice = &plane->plane.layout.slices[0];
 
-   if (panvk_priv_bo_create(dev, panvk_image_get_total_size(plain), 0,
-                            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT, &image->g2_plain.bo) != VK_SUCCESS) {
+   if (panvk_priv_bo_create_for(dev, PANVK_G2_LEDGER_IMAGE, panvk_image_get_total_size(plain), 0,
+                                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT, &image->g2_plain.bo) != VK_SUCCESS) {
       static uint32_t logged;
 
       image->g2_plain.bo = NULL;
@@ -1209,8 +1209,8 @@ panvk_image_plane_bind_mem(struct panvk_device *dev,
       const uint64_t size = PAN_CRC_HEADER_SIZE_B + slice->crc.size_B;
 
       if (!plane->crc_bo &&
-          panvk_priv_bo_create(dev, size, 0, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
-                               &plane->crc_bo) != VK_SUCCESS) {
+          panvk_priv_bo_create_for(dev, PANVK_G2_LEDGER_IMAGE, size, 0,
+                                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT, &plane->crc_bo) != VK_SUCCESS) {
          plane->image.props.crc = false;
          return;
       }

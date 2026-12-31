@@ -11,6 +11,7 @@
 #include "kmod/kbase_kmod.h"
 #include "util/log.h"
 #include "util/timespec.h"
+#include "util/u_debug.h"
 #include "panvk_device.h"
 #include "panvk_physical_device.h"
 #include "panvk_priv_bo.h"
@@ -20,6 +21,26 @@ static struct panvk_device *
 to_dev(struct u_trace_context *utctx)
 {
    return container_of(utctx, struct panvk_device, utrace.utctx);
+}
+
+/* The memory of the buffers, made for the first one: without tracing there is none, and it is 10 MiB. Under
+ * copy_buf_heap_lock. */
+static bool
+init_copy_buf_heap(struct panvk_device *dev)
+{
+   if (dev->utrace.copy_buf_heap_bo)
+      return true;
+
+   if (panvk_priv_bo_create(dev, debug_get_num_option("PANVK_UTRACE_CLONE_MEM_SIZE", 0xa00000), 0,
+                            VK_SYSTEM_ALLOCATION_SCOPE_DEVICE,
+                            &dev->utrace.copy_buf_heap_bo) != VK_SUCCESS) {
+      dev->utrace.copy_buf_heap_bo = NULL;
+      return false;
+   }
+
+   util_vma_heap_init(&dev->utrace.copy_buf_heap, dev->utrace.copy_buf_heap_bo->addr.dev,
+                      dev->utrace.copy_buf_heap_bo->bo->size);
+   return true;
 }
 
 void *
@@ -32,9 +53,15 @@ panvk_utrace_create_buffer(struct u_trace_context *utctx, uint64_t size_B)
    const uint64_t alignment = 0x40;
 
    simple_mtx_lock(&dev->utrace.copy_buf_heap_lock);
+   const bool have_heap = init_copy_buf_heap(dev);
    const uint64_t addr_dev =
-      util_vma_heap_alloc(&dev->utrace.copy_buf_heap, size_B, alignment);
+      have_heap ? util_vma_heap_alloc(&dev->utrace.copy_buf_heap, size_B, alignment) : 0;
    simple_mtx_unlock(&dev->utrace.copy_buf_heap_lock);
+
+   if (!have_heap) {
+      mesa_loge("Couldn't allocate the memory for utrace buffers");
+      return NULL;
+   }
 
    if (!addr_dev) {
       mesa_loge("Couldn't allocate utrace buffer (size = 0x%" PRIx64 ")."

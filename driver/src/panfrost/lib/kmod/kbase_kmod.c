@@ -47,6 +47,7 @@
 #include "util/macros.h"
 #include "util/os_file.h"
 #include "util/os_mman.h"
+#include "util/simple_mtx.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
 #include "util/u_sync_provider.h"
@@ -180,6 +181,19 @@ struct kbase_ioctl_mem_exec_init {
 #define KBASE_IOCTL_MEM_ALLOC     _IOWR(KBASE_IOCTL_TYPE, 5, union kbase_ioctl_mem_alloc)
 #define KBASE_IOCTL_MEM_FREE      _IOW(KBASE_IOCTL_TYPE, 7, struct kbase_ioctl_mem_free)
 #define KBASE_IOCTL_MEM_EXEC_INIT _IOW(KBASE_IOCTL_TYPE, 38, struct kbase_ioctl_mem_exec_init)
+
+/* nr 6: the pages behind the region that starts at gpu_addr, EINVAL when none does. */
+union kbase_ioctl_mem_query {
+   struct {
+      uint64_t gpu_addr;
+      uint64_t query;
+   } in;
+   struct {
+      uint64_t value;
+   } out;
+};
+#define KBASE_IOCTL_MEM_QUERY      _IOWR(KBASE_IOCTL_TYPE, 6, union kbase_ioctl_mem_query)
+#define KBASE_MEM_QUERY_COMMIT_SIZE 1
 
 struct kbase_ioctl_mem_jit_init {
    uint64_t va_pages;
@@ -335,11 +349,178 @@ struct kbase_kmod_bo {
    /* The dma-buf behind an exportable or imported BO, owned by the BO, so it can be handed out
     * again (kbase memory of its own has none). -1 when there is none. */
    int dmabuf;
+   /* PANVK_G2_MEM_LEDGER: the kind + 1 it is counted as, 0 when it is not, and its place in
+    * kb_mem.grow. */
+   uint8_t mem_kind;
+   struct list_head mem_link;
 };
 
 struct kbase_kmod_vm {
    struct pan_kmod_vm base;
 };
+
+/* ---- memory ledger ---------------------------------------------------------------------------
+ *
+ * PANVK_G2_MEM_LEDGER, diagnostics: every page this backend gets from kbase, for the whole process.
+ * With the option off nothing is counted and nothing is locked. */
+
+DEBUG_GET_ONCE_NUM_OPTION(kbase_mem_ledger, "PANVK_G2_MEM_LEDGER", 0)
+
+struct kbase_mem_heap {
+   struct list_head link;
+   struct pan_kmod_dev *dev;
+   uint64_t ctx_va, first_chunk;
+   uint32_t chunk_size;
+};
+
+static struct {
+   simple_mtx_t lock;
+   struct pan_kmod_kbase_mem kind[PAN_KMOD_KBASE_MEM_KINDS];
+   /* GROW and TILER as of the last report. */
+   uint64_t grown;
+   uint64_t peak;
+   struct list_head grow;  /* kbase_kmod_bo */
+   struct list_head heaps; /* kbase_mem_heap */
+} kb_mem = {
+   .lock = SIMPLE_MTX_INITIALIZER,
+   .grow = {&kb_mem.grow, &kb_mem.grow},
+   .heaps = {&kb_mem.heaps, &kb_mem.heaps},
+};
+
+int64_t
+pan_kmod_kbase_mem_ledger(void)
+{
+   return debug_get_option_kbase_mem_ledger();
+}
+
+static void
+kbase_mem_update_peak(void)
+{
+   const uint64_t now = kb_mem.kind[PAN_KMOD_KBASE_MEM_BUFFER].bytes +
+                        kb_mem.kind[PAN_KMOD_KBASE_MEM_EXEC].bytes +
+                        kb_mem.kind[PAN_KMOD_KBASE_MEM_QUEUE].bytes + kb_mem.grown;
+   kb_mem.peak = MAX2(kb_mem.peak, now);
+}
+
+static void
+kbase_mem_count(enum pan_kmod_kbase_mem_kind kind, uint64_t bytes, bool add)
+{
+   if (likely(!pan_kmod_kbase_mem_ledger()))
+      return;
+   simple_mtx_lock(&kb_mem.lock);
+   struct pan_kmod_kbase_mem *k = &kb_mem.kind[kind];
+   k->bytes += add ? bytes : -bytes;
+   k->reserved += add ? bytes : -bytes;
+   k->count += add ? 1 : -1;
+   kbase_mem_update_peak();
+   simple_mtx_unlock(&kb_mem.lock);
+}
+
+/* After pan_kmod_bo_init. */
+static void
+kbase_mem_count_bo(struct kbase_kmod_bo *bo, enum pan_kmod_kbase_mem_kind kind)
+{
+   if (likely(!pan_kmod_kbase_mem_ledger()))
+      return;
+   bo->mem_kind = kind + 1;
+   if (kind != PAN_KMOD_KBASE_MEM_GROW) {
+      kbase_mem_count(kind, bo->base.size, true);
+      return;
+   }
+   simple_mtx_lock(&kb_mem.lock);
+   list_addtail(&bo->mem_link, &kb_mem.grow);
+   simple_mtx_unlock(&kb_mem.lock);
+}
+
+static void
+kbase_mem_uncount_bo(struct kbase_kmod_bo *bo)
+{
+   if (likely(!bo->mem_kind))
+      return;
+   if (bo->mem_kind - 1 != PAN_KMOD_KBASE_MEM_GROW) {
+      kbase_mem_count(bo->mem_kind - 1, bo->base.size, false);
+      return;
+   }
+   simple_mtx_lock(&kb_mem.lock);
+   list_del(&bo->mem_link);
+   simple_mtx_unlock(&kb_mem.lock);
+}
+
+static uint64_t
+kbase_mem_query_commit(struct pan_kmod_dev *dev, uint64_t va)
+{
+   union kbase_ioctl_mem_query q = {.in = {.gpu_addr = va, .query = KBASE_MEM_QUERY_COMMIT_SIZE}};
+   return pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_QUERY, &q) ? 0 : q.out.value * 4096;
+}
+
+/* The kernel adds chunks to a tiler heap on its own and the CPU cannot read the list it keeps. But
+ * they come from one zone of its choice, aligned to their size where that is 2 MB, so they are found by
+ * asking around the first one, until KBASE_MEM_CHUNK_GAP addresses in a row have none. Two heaps in one
+ * device share the zone: seen[] keeps a chunk from being counted for both. A lower bound. */
+#define KBASE_MEM_CHUNK_GAP  64
+#define KBASE_MEM_CHUNK_SEEN 4096
+
+static unsigned
+kbase_mem_find_chunks(const struct kbase_mem_heap *h, uint64_t *seen, unsigned nr_seen)
+{
+   for (int dir = -1; dir <= 1; dir += 2) {
+      uint64_t va = dir < 0 ? h->first_chunk : h->first_chunk + h->chunk_size;
+      for (unsigned gap = 0; gap < KBASE_MEM_CHUNK_GAP && va >= h->chunk_size;
+           va += dir * (int64_t)h->chunk_size) {
+         bool known = false;
+         for (unsigned i = 0; i < nr_seen && !known; i++)
+            known = seen[i] == va;
+         if (known) {
+            gap = 0;
+         } else if (kbase_mem_query_commit(h->dev, va) == h->chunk_size) {
+            gap = 0;
+            if (nr_seen == KBASE_MEM_CHUNK_SEEN)
+               return nr_seen;
+            seen[nr_seen++] = va;
+         } else {
+            gap++;
+         }
+      }
+   }
+   return nr_seen;
+}
+
+void
+pan_kmod_kbase_mem_stats(struct pan_kmod_kbase_mem out[PAN_KMOD_KBASE_MEM_KINDS], uint64_t *peak)
+{
+   simple_mtx_lock(&kb_mem.lock);
+   struct pan_kmod_kbase_mem grow = {0}, tiler = {0};
+   list_for_each_entry(struct kbase_kmod_bo, bo, &kb_mem.grow, mem_link) {
+      grow.bytes += kbase_mem_query_commit(bo->base.dev, bo->gpu_va);
+      grow.reserved += bo->base.size;
+      grow.count++;
+   }
+   uint64_t *seen = list_is_empty(&kb_mem.heaps) ? NULL : malloc(KBASE_MEM_CHUNK_SEEN * sizeof(*seen));
+   if (seen) {
+      const struct pan_kmod_dev *dev = NULL;
+      unsigned nr_seen = 0;
+      list_for_each_entry(struct kbase_mem_heap, h, &kb_mem.heaps, link) {
+         /* Another device has addresses of its own. Its heaps follow one another in the list unless
+          * devices make queues in turns, which none does. */
+         if (h->dev != dev)
+            nr_seen = 0;
+         dev = h->dev;
+         const unsigned before = nr_seen;
+         nr_seen = kbase_mem_find_chunks(h, seen, nr_seen);
+         tiler.bytes += (uint64_t)(nr_seen - before) * h->chunk_size;
+         tiler.count += nr_seen - before;
+      }
+      tiler.reserved = tiler.bytes;
+      free(seen);
+   }
+   kb_mem.kind[PAN_KMOD_KBASE_MEM_GROW] = grow;
+   kb_mem.kind[PAN_KMOD_KBASE_MEM_TILER] = tiler;
+   kb_mem.grown = grow.bytes + tiler.bytes;
+   kbase_mem_update_peak();
+   memcpy(out, kb_mem.kind, sizeof(kb_mem.kind));
+   *peak = kb_mem.peak;
+   simple_mtx_unlock(&kb_mem.lock);
+}
 
 static bool
 kbase_kmod_query_props(int fd, struct pan_kmod_dev_props *props)
@@ -722,6 +903,7 @@ kbase_alloc_exportable(struct pan_kmod_dev *dev, struct kbase_kmod_bo *bo, uint6
    bo->dmabuf = data.fd;
    pan_kmod_bo_init(&bo->base, dev, NULL, got * 4096, flags & ~PAN_KMOD_BO_FLAG_WB_MMAP,
                     p_atomic_inc_return(&kbase_dev->next_handle));
+   kbase_mem_count_bo(bo, PAN_KMOD_KBASE_MEM_EXPORT);
    return &bo->base;
 }
 
@@ -894,6 +1076,9 @@ allocated:
 
    pan_kmod_bo_init(&bo->base, dev, exclusive_vm, pages * 4096, flags,
                     p_atomic_inc_return(&kbase_dev->next_handle));
+   kbase_mem_count_bo(bo, exec   ? PAN_KMOD_KBASE_MEM_EXEC
+                          : grow ? PAN_KMOD_KBASE_MEM_GROW
+                                 : PAN_KMOD_KBASE_MEM_BUFFER);
    return &bo->base;
 }
 
@@ -919,6 +1104,7 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
 {
    struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
 
+   kbase_mem_uncount_bo(kbase_bo);
    if (kbase_bo->exec) {
       struct kbase_ioctl_mem_free req = {.gpu_addr = kbase_bo->gpu_va};
       if (pan_kmod_ioctl(bo->dev->fd, KBASE_IOCTL_MEM_FREE, &req))
@@ -1092,6 +1278,7 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
    bo->dmabuf = os_dupfd_cloexec(fd);
    pan_kmod_bo_init(&bo->base, dev, NULL, pages * 4096, PAN_KMOD_BO_FLAG_IMPORTED,
                     p_atomic_inc_return(&kbase_dev->next_handle));
+   kbase_mem_count_bo(bo, PAN_KMOD_KBASE_MEM_IMPORT);
 
    struct pan_kmod_bo **slot = util_sparse_array_get(&dev->handle_to_bo.array, bo->base.handle);
    if (bo->dmabuf < 0 || !slot) {
@@ -1159,6 +1346,7 @@ kbase_kmod_bo_import_host_ptr(struct pan_kmod_dev *dev, void *ptr, uint64_t size
    bo->dmabuf = -1;
    pan_kmod_bo_init(&bo->base, dev, NULL, size, PAN_KMOD_BO_FLAG_WB_MMAP,
                     p_atomic_inc_return(&kbase_dev->next_handle));
+   kbase_mem_count_bo(bo, PAN_KMOD_KBASE_MEM_HOST);
    return &bo->base;
 
 err_free:
@@ -2650,6 +2838,12 @@ struct kbase_ioctl_cs_tiler_heap_term {
 #define CS_OP_ERROR_BARRIER 47u
 #define CS_OP_SYNC_ADD64    51u
 #define CS_OP_SYNC_WAIT64   53u
+/* Only the keep-awake loop (kbase_csf_awake_program) uses these. */
+#define CS_OP_ARITH_IMM32    16u
+#define CS_OP_ARITH_REG32    18u
+#define CS_OP_LOAD_MULTIPLE  20u
+#define CS_OP_STORE_MULTIPLE 21u
+#define CS_OP_BRANCH         22u
 
 #define KBASE_CSF_RING_SIZE (64 * 1024)
 #define KBASE_CSF_MAX_SUBS  256
@@ -2700,7 +2894,18 @@ struct pan_kmod_kbase_csf_group {
    uint8_t kcpu_wait_id;
    uint64_t foreign_next, foreign_wait;
    bool faulted;
+   /* Doorbells: whether one was rung for what is pending, the oldest pending submission when the
+    * event thread last looked, and since when. */
+   bool rang;
+   uint64_t watch_seq, watch_since;
    uint64_t test_lost_at; /* KBASE_CSF_TEST_LOST: when to act as if kbase reported an error */
+   /* pan_kmod_kbase_csf_keep_awake_queue: the extra queue's index (0: none), the loop it calls,
+    * the system counter's rate, the generation of the last handed-over submission and the
+    * statistics word as last read. */
+   unsigned awake_q;
+   void *awake_cpu;
+   uint64_t awake_va, awake_hz, awake_prev;
+   uint32_t awake_gen;
 };
 
 /* The device the frame fences are made on: the one whose CSF queue was created last. */
@@ -2960,7 +3165,15 @@ kbase_csf_alloc(struct kbase_kmod_dev *kdev, uint64_t size, uint64_t flags, uint
       return NULL;
    }
    *va = (uint64_t)(uintptr_t)p;
+   kbase_mem_count(PAN_KMOD_KBASE_MEM_QUEUE, pages * 4096, true);
    return p;
+}
+
+static void
+kbase_csf_free(void *p, uint64_t size)
+{
+   munmap(p, size);
+   kbase_mem_count(PAN_KMOD_KBASE_MEM_QUEUE, size, false);
 }
 
 /* Diagnostics: the rings write the system counter around each submission, into what the seqnos
@@ -2970,8 +3183,83 @@ kbase_csf_alloc(struct kbase_kmod_dev *kdev, uint64_t size, uint64_t flags, uint
    (64 + ((slot) - 1) * 2 * PAN_KMOD_KBASE_CSF_MAX_QUEUES +                                        \
     ((end) ? PAN_KMOD_KBASE_CSF_MAX_QUEUES : 0) + (q))
 
+/* Diagnostics, on the second page: per slot and queue, when the ring got to the submission
+ * (before any of its waits) and when it was past the waits for the same group and for sync
+ * files. The start stamp then comes after the waits for other queues and the flush. */
+#define KBASE_CSF_SEQNO_SIZE 8192
+#define KBASE_CSF_STAMP2(slot, q, waited)                                                          \
+   (512 + ((slot) - 1) * 2 * PAN_KMOD_KBASE_CSF_MAX_QUEUES +                                       \
+    ((waited) ? PAN_KMOD_KBASE_CSF_MAX_QUEUES : 0) + (q))
+
 /* Where the foreign waits' seqno is, in u64s: past the queues' own, ahead of the stamps. */
 #define KBASE_CSF_FOREIGN_SEQNO 40
+/* The keep-awake loop's words: its timestamp scratch, the generation of the submission handed
+ * over last (low 32 bits), and its statistics (low: ticks spun, high: loops run). */
+#define KBASE_CSF_AWAKE_SEQNO 48
+
+#define KBASE_CSF_AWAKE_LEN 24
+
+static uint64_t
+ka_reg32(unsigned sub, unsigned d, unsigned s0, unsigned s1)
+{
+   return cs_ins(CS_OP_ARITH_REG32, ((uint64_t)d << 48) | ((uint64_t)s0 << 40) |
+                                       ((uint64_t)s1 << 32) | ((uint64_t)sub << 24));
+}
+
+static uint64_t
+ka_addi(unsigned d, unsigned s, uint32_t imm)
+{
+   return cs_ins(CS_OP_ARITH_IMM32, ((uint64_t)d << 48) | ((uint64_t)s << 40) | imm);
+}
+
+static uint64_t
+ka_branch(unsigned cond, unsigned reg, int off)
+{
+   return cs_ins(CS_OP_BRANCH, ((uint64_t)reg << 40) | ((uint64_t)cond << 28) |
+                                  (uint16_t)(int16_t)off);
+}
+
+/* r4:r5 the KBASE_CSF_AWAKE_SEQNO words, r0 the ticks to stay, r6 at most this many rounds,
+ * r7 the generation the loop belongs to: it ends early once a newer one is handed over. r12 and
+ * r13 keep their values from one call to the next (ticks spun and loops run) and are stored as
+ * the statistics word at the end. Branch targets are the next instruction plus the offset. */
+static void
+kbase_csf_awake_program(uint64_t *p)
+{
+   enum { SUB = 2, ADD = 1, UMIN = 0, LEQUAL = 0, EQUAL = 2, NEQUAL = 3, ALWAYS = 6 };
+   const uint64_t st_ts = cs_ins(CS_OP_STORE_STATE, 4ull << 40);
+   const uint64_t wait = cs_ins(CS_OP_WAIT, 0xffffull << 16);
+#define KA_LD(d, off) cs_ins(CS_OP_LOAD_MULTIPLE, ((uint64_t)(d) << 48) | (4ull << 40) | (1ull << 16) | (off))
+   unsigned n = 0;
+
+   p[n++] = st_ts;                     /* 0: the start */
+   p[n++] = wait;
+   p[n++] = KA_LD(1, 0);
+   p[n++] = wait;
+   p[n++] = st_ts;                     /* 4: each round */
+   p[n++] = wait;
+   p[n++] = KA_LD(2, 0);
+   p[n++] = KA_LD(10, 8);
+   p[n++] = wait;
+   p[n++] = ka_reg32(SUB, 3, 2, 1);    /* r3 = now - start */
+   p[n++] = ka_reg32(UMIN, 3, 3, 0);
+   p[n++] = ka_reg32(SUB, 3, 0, 3);    /* r3 = what is left, never below 0 */
+   p[n++] = ka_reg32(SUB, 11, 10, 7);  /* r11 != 0: a newer submission is there */
+   p[n++] = ka_addi(6, 6, UINT32_MAX); /* 13 */
+   p[n++] = ka_branch(NEQUAL, 11, 3);  /* 14 -> 18 */
+   p[n++] = ka_branch(EQUAL, 6, 2);    /* 15 -> 18 */
+   p[n++] = ka_branch(EQUAL, 3, 1);    /* 16 -> 18 */
+   p[n++] = ka_branch(ALWAYS, 0, -14); /* 17 -> 4 */
+   p[n++] = ka_reg32(SUB, 3, 2, 1);    /* 18 */
+   p[n++] = ka_reg32(ADD, 12, 12, 3);
+   p[n++] = ka_addi(13, 13, 1);
+   p[n++] = cs_ins(CS_OP_STORE_MULTIPLE, (12ull << 48) | (4ull << 40) | (3ull << 16) | 16);
+   p[n++] = wait;
+   p[n++] = 0;
+#undef KA_LD
+   (void)LEQUAL;
+   assert(n == KBASE_CSF_AWAKE_LEN);
+}
 
 static uint64_t kb_last_wake;
 
@@ -2999,12 +3287,18 @@ static void
 kbase_csf_gap(struct pan_kmod_kbase_csf_group *g, const struct kbase_csf_sub *s)
 {
    uint64_t start = UINT64_MAX, end = 0;
+   unsigned first = 0;
 
    if (!s->slot)
       return;
    u_foreach_bit(q, s->mask) {
-      if (s->stamped & BITFIELD_BIT(q))
-         start = MIN2(start, g->seqno[KBASE_CSF_STAMP(s->slot, q, false)]);
+      if (s->stamped & BITFIELD_BIT(q)) {
+         const uint64_t t = g->seqno[KBASE_CSF_STAMP(s->slot, q, false)];
+         if (t < start) {
+            start = t;
+            first = q;
+         }
+      }
       end = MAX2(end, g->seqno[KBASE_CSF_STAMP(s->slot, q, true)]);
    }
    if (!s->stamped || !start || start > end)
@@ -3026,6 +3320,19 @@ kbase_csf_gap(struct pan_kmod_kbase_csf_group *g, const struct kbase_csf_sub *s)
       v[PAN_KMOD_KBASE_GAP_STARVED_NS] = (kick - g->gap_end) * ns;
       v[PAN_KMOD_KBASE_GAP_HIST + h] = 1;
       v[PAN_KMOD_KBASE_GAP_HIST + 4 + h] = len;
+      /* Handed over, not started: until the ring of the queue that started first got there, then
+       * its waits for the same group and sync files, then the rest (waits for other queues, the
+       * flush). In GPU ticks, the first part from the hand-over as above. */
+      const uint64_t arrived = g->seqno[KBASE_CSF_STAMP2(s->slot, first, false)];
+      const uint64_t waited = g->seqno[KBASE_CSF_STAMP2(s->slot, first, true)];
+      if (arrived && waited) {
+         const uint64_t a = CLAMP(arrived, kick, start), w = CLAMP(waited, a, start);
+
+         v[PAN_KMOD_KBASE_GAP_PICKUP_NS] = (a - kick) * ns;
+         v[PAN_KMOD_KBASE_GAP_OWNWAIT_NS] = (w - a) * ns;
+         v[PAN_KMOD_KBASE_GAP_PRE_NS] = (start - w) * ns;
+      }
+      v[PAN_KMOD_KBASE_GAP_LATE_HIST + h] = (start - kick) * ns;
       if (h == 3) {
          /* On CLOCK_MONOTONIC, to be matched with a scheduler trace. */
          const uint64_t now = kb_counter() + offset, mono = ks_now();
@@ -3102,6 +3409,117 @@ kbase_csf_group_lost(struct pan_kmod_kbase_csf_group *g)
    __sync_synchronize();
    if (pan_kmod_ioctl(g->kdev->base.fd, KBASE_IOCTL_CS_EVENT_SIGNAL, NULL))
       mesa_loge("kbase: CS_EVENT_SIGNAL failed (err=%d)", errno);
+}
+
+static bool kb_doorbell;
+static int kb_idle_flush = 1;
+static bool kb_awake_queue;
+static uint32_t kb_awake_us;
+
+void
+pan_kmod_kbase_csf_keep_awake_queue(bool want)
+{
+   __atomic_store_n(&kb_awake_queue, want, __ATOMIC_RELAXED);
+}
+
+void
+pan_kmod_kbase_csf_keep_awake(uint32_t us)
+{
+   __atomic_store_n(&kb_awake_us, us, __ATOMIC_RELAXED);
+}
+
+void
+pan_kmod_kbase_csf_idle_flush(int flush)
+{
+   __atomic_store_n(&kb_idle_flush, flush, __ATOMIC_RELAXED);
+}
+
+void
+pan_kmod_kbase_csf_use_doorbell(bool use)
+{
+   __atomic_store_n(&kb_doorbell, use, __ATOMIC_RELAXED);
+}
+
+static void
+kbase_csf_kick(struct pan_kmod_kbase_csf_group *g, unsigned q)
+{
+   struct kbase_ioctl_cs_queue_addr k = {.buffer_gpu_addr = g->ring[q].va};
+
+   if (pan_kmod_ioctl(g->kdev->base.fd, KBASE_IOCTL_CS_QUEUE_KICK, &k))
+      mesa_loge("kbase: CS_QUEUE_KICK of queue %u failed (err=%d)", q, errno);
+}
+
+/* CS_INSERT of these queues has moved. The ioctl hands that to a kernel thread, which takes the
+ * scheduler's lock before the firmware hears of it. While the queue is on a slot (CS_ACTIVE) its
+ * doorbell page reaches the firmware directly. Off the slot the kernel maps a page without effect
+ * there and clears CS_ACTIVE, and only the ioctl brings the queue back. */
+static void
+kbase_csf_notify(struct pan_kmod_kbase_csf_group *g, uint32_t mask)
+{
+   const bool doorbell = __atomic_load_n(&kb_doorbell, __ATOMIC_RELAXED);
+   unsigned rings = 0, kicks = 0;
+
+   /* CS_INSERT has to be out before CS_ACTIVE is read: a queue that goes idle in between either
+    * has the new work seen by the kernel or shows up as inactive here. */
+#if defined(__aarch64__)
+   __asm__ volatile("dsb sy" : : : "memory");
+#else
+   __sync_synchronize();
+#endif
+   u_foreach_bit(q, mask) {
+      struct kbase_csf_ring *r = &g->ring[q];
+
+      if (doorbell && (r->output[1] & 1)) {
+         *(volatile uint32_t *)r->io = 1;
+         rings++;
+      } else {
+         kbase_csf_kick(g, q);
+         kicks++;
+      }
+   }
+   if (rings)
+      __atomic_store_n(&g->rang, true, __ATOMIC_RELAXED);
+   __atomic_fetch_add(&kb_lat[PAN_KMOD_KBASE_LAT_RINGS], rings, __ATOMIC_RELAXED);
+   __atomic_fetch_add(&kb_lat[PAN_KMOD_KBASE_LAT_KICKS], kicks, __ATOMIC_RELAXED);
+}
+
+/* Under c->lock, every few ms while something is pending: a queue that has left its slot with work
+ * in its ring gets the ioctl, and so does one whose oldest submission has not moved for 10 ms. One
+ * too many is harmless. */
+static void
+kbase_csf_rekick(struct pan_kmod_kbase_csf_group *g)
+{
+   if (!__atomic_load_n(&g->rang, __ATOMIC_RELAXED) || g->faulted || g->test_lost_at)
+      return;
+   if (!g->nr_subs) {
+      g->watch_seq = 0;
+      return;
+   }
+
+   const struct kbase_csf_sub *s = &g->subs[g->first_sub];
+   const uint64_t now = ks_now();
+   if (g->watch_seq != s->seq) {
+      g->watch_seq = s->seq;
+      g->watch_since = now;
+      return;
+   }
+   const uint64_t age = now - g->watch_since;
+   if (age < 1000000)
+      return;
+   bool kicked = false;
+   u_foreach_bit(q, s->mask) {
+      struct kbase_csf_ring *r = &g->ring[q];
+      const bool idle = !(r->output[1] & 1);
+
+      if (r->input[0] == r->output[0] || (!idle && age < 10000000))
+         continue;
+      kbase_csf_kick(g, q);
+      kicked = true;
+      if (idle)
+         __atomic_fetch_add(&kb_lat[PAN_KMOD_KBASE_LAT_REKICKS], 1, __ATOMIC_RELAXED);
+   }
+   if (kicked)
+      g->watch_since = now;
 }
 
 static void *
@@ -3213,6 +3631,7 @@ kbase_csf_thread(void *arg)
       pthread_mutex_lock(&c->lock);
       list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
          const unsigned k = kbase_csf_collect(g, fin + n, ARRAY_SIZE(fin) - n);
+         kbase_csf_rekick(g);
          if (dbg && k) {
             for (unsigned q = 0; q < g->nr_queues; q++)
                mesa_logi("kbase csf: group %u queue %u done to seqno %" PRIu64 ", error 0x%x",
@@ -3279,21 +3698,36 @@ pan_kmod_kbase_csf_group_create(struct pan_kmod_dev *dev, unsigned nr_queues,
    g->kdev = kdev;
    g->nr_queues = nr_queues;
    g->next_seq = 1;
+   if (__atomic_load_n(&kb_awake_queue, __ATOMIC_RELAXED) &&
+       nr_queues < PAN_KMOD_KBASE_CSF_MAX_QUEUES && dev->props.timestamp_frequency) {
+      g->awake_cpu = kbase_csf_alloc(kdev, 4096, 0xfull | BASE_MEM_SAME_VA | BASE_MEM_UNCACHED_GPU,
+                                     &g->awake_va);
+      if (g->awake_cpu) {
+         kbase_csf_awake_program(g->awake_cpu);
+         g->awake_q = nr_queues;
+         g->awake_hz = dev->props.timestamp_frequency;
+      } else {
+         mesa_loge("kbase: no memory for the keep-awake loop, going without");
+      }
+   }
+   const unsigned nr_rings = nr_queues + (g->awake_q ? 1 : 0);
 
-   g->seqno = kbase_csf_alloc(kdev, 4096, 0xfull | BASE_MEM_SAME_VA | BASE_MEM_CSF_EVENT,
+   g->seqno = kbase_csf_alloc(kdev, KBASE_CSF_SEQNO_SIZE, 0xfull | BASE_MEM_SAME_VA | BASE_MEM_CSF_EVENT,
                               &g->seq_va);
    if (!g->seqno)
       goto err_free;
    for (unsigned q = 0; q < nr_queues; q++)
       g->seqno[q * 8] = 0;
    g->seqno[KBASE_CSF_FOREIGN_SEQNO] = 0;
+   for (unsigned i = 0; i < 3; i++)
+      g->seqno[KBASE_CSF_AWAKE_SEQNO + i] = 0;
 
    union kbase_ioctl_cs_queue_group_create gc = {
       .in = {
          .tiler_mask = 1,
          .fragment_mask = fragment_mask,
          .compute_mask = compute_mask,
-         .cs_min = nr_queues,
+         .cs_min = nr_rings,
          .priority = priority,
          .tiler_max = 1,
          .fragment_max = max_fragment,
@@ -3314,6 +3748,7 @@ pan_kmod_kbase_csf_group_create(struct pan_kmod_dev *dev, unsigned nr_queues,
                         (off_t)dreq.out.gpu_va);
          if (p != MAP_FAILED) {
             g->dvs = p;
+            kbase_mem_count(PAN_KMOD_KBASE_MEM_QUEUE, KBASE_DVS_PAGES * 4096, true);
             gc.in.dvs_buf = (uint64_t)(uintptr_t)p | 6;
          }
       }
@@ -3344,7 +3779,7 @@ pan_kmod_kbase_csf_group_create(struct pan_kmod_dev *dev, unsigned nr_queues,
       goto err_free_seq;
    }
 
-   for (unsigned q = 0; q < nr_queues; q++) {
+   for (unsigned q = 0; q < nr_rings; q++) {
       struct kbase_csf_ring *r = &g->ring[q];
       /* GPU-uncached, as panthor maps its rings: the CPU writes them while the GPU runs them,
        * so no ring line may be served stale from the GPU's L2. See also the cache line padding
@@ -3384,7 +3819,7 @@ pan_kmod_kbase_csf_group_create(struct pan_kmod_dev *dev, unsigned nr_queues,
    /* PanVK's streams assume every CS register starts at zero (its subqueue seqno registers
     * are compared against sync objects initialised to 1). Nothing guarantees that for a kbase
     * queue, so the first thing each ring does is zero them all. */
-   for (unsigned q = 0; q < nr_queues; q++) {
+   for (unsigned q = 0; q < nr_rings; q++) {
       struct kbase_csf_ring *r = &g->ring[q];
       for (unsigned reg = 0; reg < kdev->csif.cs_reg_count; reg += 2)
          kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (uint64_t)reg << 48));
@@ -3408,7 +3843,7 @@ pan_kmod_kbase_csf_group_create(struct pan_kmod_dev *dev, unsigned nr_queues,
    return g;
 
 err_term:
-   for (unsigned q = 0; q < nr_queues; q++) {
+   for (unsigned q = 0; q < nr_rings; q++) {
       struct kbase_csf_ring *r = &g->ring[q];
       if (r->io)
          munmap(r->io, 3 * 4096);
@@ -3417,19 +3852,21 @@ err_term:
       struct kbase_ioctl_cs_queue_group_term t = {.group_handle = g->handle};
       pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_TERMINATE, &t);
    }
-   for (unsigned q = 0; q < nr_queues; q++) {
+   for (unsigned q = 0; q < nr_rings; q++) {
       struct kbase_csf_ring *r = &g->ring[q];
       if (r->cpu) {
          struct kbase_ioctl_cs_queue_addr a = {.buffer_gpu_addr = r->va};
          pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_TERMINATE, &a);
-         munmap(r->cpu, KBASE_CSF_RING_SIZE);
+         kbase_csf_free(r->cpu, KBASE_CSF_RING_SIZE);
       }
    }
 err_free_seq:
    if (g->dvs)
-      munmap(g->dvs, KBASE_DVS_PAGES * 4096);
-   munmap((void *)g->seqno, 4096);
+      kbase_csf_free(g->dvs, KBASE_DVS_PAGES * 4096);
+   kbase_csf_free((void *)g->seqno, KBASE_CSF_SEQNO_SIZE);
 err_free:
+   if (g->awake_cpu)
+      kbase_csf_free(g->awake_cpu, 4096);
    free(g);
    return NULL;
 }
@@ -3455,20 +3892,22 @@ pan_kmod_kbase_csf_group_destroy(struct pan_kmod_kbase_csf_group *g)
 
    struct kbase_ioctl_cs_queue_group_term t = {.group_handle = g->handle};
    pan_kmod_ioctl(kdev->base.fd, KBASE_IOCTL_CS_QUEUE_GROUP_TERMINATE, &t);
-   for (unsigned q = 0; q < g->nr_queues; q++) {
+   for (unsigned q = 0; q < g->nr_queues + (g->awake_q ? 1 : 0); q++) {
       struct kbase_csf_ring *r = &g->ring[q];
       munmap(r->io, 3 * 4096);
       struct kbase_ioctl_cs_queue_addr a = {.buffer_gpu_addr = r->va};
       pan_kmod_ioctl(kdev->base.fd, KBASE_IOCTL_CS_QUEUE_TERMINATE, &a);
-      munmap(r->cpu, KBASE_CSF_RING_SIZE);
+      kbase_csf_free(r->cpu, KBASE_CSF_RING_SIZE);
    }
    if (g->kcpu_wait_created) {
       struct kbase_ioctl_kcpu_queue_delete del = {.id = g->kcpu_wait_id};
       pan_kmod_ioctl(kdev->base.fd, KBASE_IOCTL_KCPU_QUEUE_DELETE, &del);
    }
    if (g->dvs)
-      munmap(g->dvs, KBASE_DVS_PAGES * 4096);
-   munmap((void *)g->seqno, 4096);
+      kbase_csf_free(g->dvs, KBASE_DVS_PAGES * 4096);
+   kbase_csf_free((void *)g->seqno, KBASE_CSF_SEQNO_SIZE);
+   if (g->awake_cpu)
+      kbase_csf_free(g->awake_cpu, 4096);
    free(g);
 }
 
@@ -3492,12 +3931,34 @@ pan_kmod_kbase_csf_tiler_heap_create(struct pan_kmod_dev *dev, uint32_t chunk_si
    }
    *heap_ctx_va = req.out.gpu_heap_va;
    *first_chunk_va = req.out.first_chunk_va;
+   struct kbase_mem_heap *h = pan_kmod_kbase_mem_ledger() ? malloc(sizeof(*h)) : NULL;
+   if (h) {
+      *h = (struct kbase_mem_heap){
+         .dev = dev,
+         .ctx_va = req.out.gpu_heap_va,
+         .first_chunk = req.out.first_chunk_va,
+         .chunk_size = chunk_size,
+      };
+      simple_mtx_lock(&kb_mem.lock);
+      list_addtail(&h->link, &kb_mem.heaps);
+      simple_mtx_unlock(&kb_mem.lock);
+   }
    return true;
 }
 
 void
 pan_kmod_kbase_csf_tiler_heap_destroy(struct pan_kmod_dev *dev, uint64_t heap_ctx_va)
 {
+   if (pan_kmod_kbase_mem_ledger()) {
+      simple_mtx_lock(&kb_mem.lock);
+      list_for_each_entry_safe(struct kbase_mem_heap, h, &kb_mem.heaps, link) {
+         if (h->dev == dev && h->ctx_va == heap_ctx_va) {
+            list_del(&h->link);
+            free(h);
+         }
+      }
+      simple_mtx_unlock(&kb_mem.lock);
+   }
    struct kbase_ioctl_cs_tiler_heap_term req = {.gpu_heap_va = heap_ctx_va};
    if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_TILER_HEAP_TERM, &req))
       mesa_loge("kbase: CS_TILER_HEAP_TERM failed (err=%d)", errno);
@@ -3528,10 +3989,16 @@ kbase_csf_emit(struct kbase_csf_ring *r, uint64_t ins)
    r->insert += 8;
 }
 
+/* worked: the queues that ran something in this submission. The others skip the cache flush
+ * unless kb_idle_flush (PANVK_KBASE_IDLE_FLUSH) asks for it: whatever they wrote was flushed
+ * behind their own last work. */
 static bool
 kbase_csf_signal_queues(struct pan_kmod_kbase_csf_group *g, uint32_t mask, uint32_t slot,
-                        uint64_t *target)
+                        uint64_t *target, uint32_t worked)
 {
+   const int idle_flush = __atomic_load_n(&kb_idle_flush, __ATOMIC_RELAXED);
+   unsigned skipped = 0;
+
    const unsigned K = g->kdev->csif.cs_reg_count - 4;
    const uint64_t A = (uint64_t)K, V = (uint64_t)K + 2;
 
@@ -3542,16 +4009,18 @@ kbase_csf_signal_queues(struct pan_kmod_kbase_csf_group *g, uint32_t mask, uint3
        * signal. */
       if (!kbase_csf_ring_reserve(g, r, (16 + (slot ? 8 : 0)) * 8))
          return false;
-      kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, V << 48));
-      {
+      if (idle_flush == 1 || (idle_flush != 2 && (worked & BITFIELD_BIT(q)))) {
+         kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, V << 48));
          const int64_t fm = debug_get_option_kbase_flush_mode();
          const uint64_t mode = fm == 1 ? ((1u << 4) | 1u)
                              : fm == 2 ? ((3u << 4) | 3u)
                                        : ((2u << 8) | (3u << 4) | 3u);
          kbase_csf_emit(r, cs_ins(CS_OP_FLUSH_CACHE2,
                                   (V << 40) | (0xffffull << 16) | mode));
+         kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 0xffffull << 16));
+      } else {
+         skipped++;
       }
-      kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 0xffffull << 16));
       if (unlikely(slot)) {
          const unsigned at = KBASE_CSF_STAMP(slot, q, true);
 
@@ -3574,6 +4043,7 @@ kbase_csf_signal_queues(struct pan_kmod_kbase_csf_group *g, uint32_t mask, uint3
       if (target)
          target[q] = r->signals;
    }
+   __atomic_fetch_add(&kb_lat[PAN_KMOD_KBASE_LAT_IDLE_FLUSH_SKIPS], skipped, __ATOMIC_RELAXED);
 
    return true;
 }
@@ -3708,6 +4178,19 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
    if (faulted || !mask)
       return 0;
 
+   if (unlikely(slot)) {
+      u_foreach_bit(q, mask) {
+         struct kbase_csf_ring *r = &g->ring[q];
+         const unsigned at = KBASE_CSF_STAMP2(slot, q, false);
+
+         if (!kbase_csf_ring_reserve(g, r, 2 * 8))
+            return 0;
+         g->seqno[at] = 0;
+         kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + at * 8)));
+         kbase_csf_emit(r, cs_ins(CS_OP_STORE_STATE, A << 40));
+      }
+   }
+
    /* Same-group semaphore waits, on the GPU: each queue of this submission first waits until
     * every queue of the waited one has signaled. */
    if (wait_mask) {
@@ -3737,6 +4220,19 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
       g->foreign_wait = 0;
    }
 
+   if (unlikely(slot)) {
+      u_foreach_bit(q, mask) {
+         struct kbase_csf_ring *r = &g->ring[q];
+         const unsigned at = KBASE_CSF_STAMP2(slot, q, true);
+
+         if (!kbase_csf_ring_reserve(g, r, 2 * 8))
+            return 0;
+         g->seqno[at] = 0;
+         kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + at * 8)));
+         kbase_csf_emit(r, cs_ins(CS_OP_STORE_STATE, A << 40));
+      }
+   }
+
    /* Behind a foreign wait always flush: one that starts between now and the end of the wait
     * says nothing about what was written by then. */
    uint32_t flush_id = 0;
@@ -3749,11 +4245,14 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
 
    /* The rings are only written from here, one submission at a time per group: the caller
     * (a vk_queue) serialises submissions. */
+   uint32_t worked = 0;
    for (unsigned i = 0; i < nr_calls; i++) {
-      if (calls[i].signal_before && !kbase_csf_signal_queues(g, mask, 0, NULL))
+      /* Signals in the middle keep their flushes. */
+      if (calls[i].signal_before && !kbase_csf_signal_queues(g, mask, 0, NULL, mask))
          return 0;
       if (!calls[i].size)
          continue;
+      worked |= BITFIELD_BIT(calls[i].queue);
       struct kbase_csf_ring *r = &g->ring[calls[i].queue];
       if (!kbase_csf_ring_reserve(g, r, (3 * PAN_KMOD_KBASE_CSF_MAX_QUEUES + 8) * 8))
          return 0;
@@ -3785,8 +4284,51 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
 
    struct kbase_csf_sub sub = {.mask = mask, .fence_fd = -1, .done = done, .data = data,
                                .stamped = stamped, .slot = slot};
-   if (!kbase_csf_signal_queues(g, mask, slot, sub.target))
+   if (!kbase_csf_signal_queues(g, mask, slot, sub.target, worked))
       return 0;
+
+   /* Keep-awake: behind every queue this submission signals, a loop on the extra queue. Never
+    * waits for room in its ring: a full one skips the loop. */
+   uint32_t awake = 0;
+   const uint32_t gen = g->awake_gen + 1;
+   const uint32_t awake_us = g->awake_q ? __atomic_load_n(&kb_awake_us, __ATOMIC_RELAXED) : 0;
+   if (awake_us) {
+      struct kbase_csf_ring *r = &g->ring[g->awake_q];
+
+      if (r->insert + (3 * PAN_KMOD_KBASE_CSF_MAX_QUEUES + 8) * 8 + 64 - r->output[0] <=
+          KBASE_CSF_RING_SIZE) {
+         const uint32_t ticks = MIN2((uint64_t)awake_us * g->awake_hz / 1000000, INT32_MAX);
+
+         u_foreach_bit(q, mask) {
+            kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + q * 64)));
+            kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (V << 48) | (sub.target[q] - 1)));
+            kbase_csf_emit(r, cs_ins(CS_OP_SYNC_WAIT64, (A << 40) | (V << 32) | (1u << 28)));
+         }
+         kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (4ull << 48) | (g->seq_va + KBASE_CSF_AWAKE_SEQNO * 8)));
+         kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, (0ull << 48) | ticks));
+         kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, (6ull << 48) | (ticks + 1u)));
+         kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, (7ull << 48) | gen));
+         kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | g->awake_va));
+         kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, (V << 48) | (KBASE_CSF_AWAKE_LEN * 8)));
+         kbase_csf_emit(r, cs_ins(CS_OP_CALL, (A << 40) | (V << 32)));
+         while (r->insert % 64)
+            kbase_csf_emit(r, 0);
+         awake = BITFIELD_BIT(g->awake_q);
+         __atomic_fetch_add(&kb_lat[PAN_KMOD_KBASE_LAT_AWAKE_SUBS], 1, __ATOMIC_RELAXED);
+      } else {
+         __atomic_fetch_add(&kb_lat[PAN_KMOD_KBASE_LAT_AWAKE_SKIPS], 1, __ATOMIC_RELAXED);
+      }
+   }
+   if (g->awake_q) {
+      const uint64_t st = g->seqno[KBASE_CSF_AWAKE_SEQNO + 2];
+      const uint32_t ticks = (uint32_t)st - (uint32_t)g->awake_prev;
+      const uint32_t runs = (uint32_t)(st >> 32) - (uint32_t)(g->awake_prev >> 32);
+
+      g->awake_prev = st;
+      __atomic_fetch_add(&kb_lat[PAN_KMOD_KBASE_LAT_AWAKE_RUNS], runs, __ATOMIC_RELAXED);
+      __atomic_fetch_add(&kb_lat[PAN_KMOD_KBASE_LAT_AWAKE_NS],
+                         ticks * 1000000000ull / g->awake_hz, __ATOMIC_RELAXED);
+   }
 
    pthread_mutex_lock(&c->lock);
    sub.seq = g->next_seq++;
@@ -3809,17 +4351,17 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
       return sub.seq;
    }
 
+   /* The loop behind the previous submission ends once it sees this. */
+   if (g->awake_q) {
+      g->awake_gen = gen;
+      g->seqno[KBASE_CSF_AWAKE_SEQNO + 1] = gen;
+   }
    __sync_synchronize();
-   u_foreach_bit(q, mask) {
+   u_foreach_bit(q, mask | awake) {
       struct kbase_csf_ring *r = &g->ring[q];
       r->input[0] = r->insert;
    }
-   __sync_synchronize();
-   u_foreach_bit(q, mask) {
-      struct kbase_ioctl_cs_queue_addr k = {.buffer_gpu_addr = g->ring[q].va};
-      if (pan_kmod_ioctl(kdev->base.fd, KBASE_IOCTL_CS_QUEUE_KICK, &k))
-         mesa_loge("kbase: CS_QUEUE_KICK of queue %u failed (err=%d)", q, errno);
-   }
+   kbase_csf_notify(g, mask | awake);
    if (wake)
       kbase_csf_wake(c);
    return sub.seq;

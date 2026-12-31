@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "panvk_big_stack.h"
 #include "panvk_cmd_frame_shaders.h"
 
 #include "panvk_cmd_alloc.h"
@@ -200,18 +201,22 @@ lower_instr(nir_builder *b, nir_instr *instr, void *cb_data)
    }
 }
 
-static VkResult
-get_frame_shader(struct panvk_device *dev,
-                 const struct panvk_frame_shader_key *key,
-                 struct panvk_internal_shader **shader_out)
+struct frame_shader_job {
+   struct panvk_device *dev;
+   const struct panvk_frame_shader_key *key;
+   VkShaderEXT handle;
+   VkResult result;
+};
+
+static void
+compile_frame_shader(void *data)
 {
+   struct frame_shader_job *job = data;
+   struct panvk_device *dev = job->dev;
+   const struct panvk_frame_shader_key *key = job->key;
    struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(dev->vk.physical);
    struct panvk_internal_shader *shader;
-   VkShaderEXT shader_handle = (VkShaderEXT)vk_meta_lookup_object(
-      &dev->meta, VK_OBJECT_TYPE_SHADER_EXT, key, sizeof(*key));
-   if (shader_handle != VK_NULL_HANDLE)
-      goto out;
 
    const struct nir_shader_compiler_options *nir_options =
       pan_get_nir_shader_compiler_options(PAN_ARCH, MESA_SHADER_FRAGMENT,
@@ -233,18 +238,19 @@ get_frame_shader(struct panvk_device *dev,
 
    pan_preprocess_nir(nir, PAN_ARCH);
 
-   VkResult result = panvk_per_arch(create_internal_shader)(
+   job->result = panvk_per_arch(create_internal_shader)(
       dev, nir, &inputs, &shader);
    ralloc_free(nir);
 
-   if (result != VK_SUCCESS)
-      return result;
+   if (job->result != VK_SUCCESS)
+      return;
 
 #if PAN_ARCH >= 9
    shader->spd = panvk_pool_alloc_desc(&dev->mempools.rw, SHADER_PROGRAM);
    if (!panvk_priv_mem_check_alloc(shader->spd)) {
       vk_shader_destroy(&dev->vk, &shader->vk, NULL);
-      return panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      job->result = panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
    }
 
    panvk_priv_mem_write_desc(shader->spd, 0, SHADER_PROGRAM, cfg) {
@@ -257,13 +263,27 @@ get_frame_shader(struct panvk_device *dev,
    }
 #endif
 
-   shader_handle = (VkShaderEXT)vk_meta_cache_object(
+   job->handle = (VkShaderEXT)vk_meta_cache_object(
       &dev->vk, &dev->meta, key, sizeof(*key), VK_OBJECT_TYPE_SHADER_EXT,
       (uint64_t)panvk_internal_shader_to_handle(shader));
+}
 
-out:
-   shader = panvk_internal_shader_from_handle(shader_handle);
-   *shader_out = shader;
+static VkResult
+get_frame_shader(struct panvk_device *dev,
+                 const struct panvk_frame_shader_key *key,
+                 struct panvk_internal_shader **shader_out)
+{
+   VkShaderEXT shader_handle = (VkShaderEXT)vk_meta_lookup_object(
+      &dev->meta, VK_OBJECT_TYPE_SHADER_EXT, key, sizeof(*key));
+   if (shader_handle == VK_NULL_HANDLE) {
+      struct frame_shader_job job = {.dev = dev, .key = key};
+      panvk_big_stack_run(compile_frame_shader, &job);
+      if (job.result != VK_SUCCESS)
+         return job.result;
+      shader_handle = job.handle;
+   }
+
+   *shader_out = panvk_internal_shader_from_handle(shader_handle);
    return VK_SUCCESS;
 }
 

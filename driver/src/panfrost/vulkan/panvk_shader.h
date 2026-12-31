@@ -541,6 +541,9 @@ struct panvk_shader_desc_info {
 #endif
 };
 
+/* descriptors of a spilling fragment program with PANVK_G2_FS_TLS_WARPS on */
+#define PANVK_G2_WARP_LEVELS 6
+
 struct panvk_shader_variant {
    struct pan_shader_info info;
 
@@ -664,6 +667,8 @@ struct panvk_shader_variant {
    };
 #endif
 #if PAN_ARCH == 15
+   /* The descriptors after spd that limit the warps in flight (PANVK_G2_FS_TLS_WARPS) */
+   bool g2_warp_spds;
    struct panvk_priv_mem g2_preamble_spd;
    bool g2_want_preamble;
 #endif

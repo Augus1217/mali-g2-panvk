@@ -38,8 +38,6 @@
  * be a performance penalty.
  */
 
-#define BI_NUM_REGISTERS 64
-
 /*
  * Insert a NOP instruction with given flow control.
  */
@@ -51,27 +49,27 @@ bi_flow(bi_context *ctx, bi_cursor cursor, enum va_flow flow)
    bi_nop(&b)->flow = flow;
 }
 
-static uint64_t
+static bi_regmask
 bi_read_mask(bi_instr *I)
 {
-   uint64_t mask = 0;
+   bi_regmask mask = 0;
 
    bi_foreach_src(I, s) {
       if (I->src[s].type == BI_INDEX_REGISTER) {
          unsigned reg = I->src[s].value;
          unsigned count = bi_count_read_registers(I, s);
 
-         mask |= (BITFIELD64_MASK(count) << reg);
+         mask |= (bi_reg_mask(count) << reg);
       }
    }
 
    return mask;
 }
 
-static uint64_t
+static bi_regmask
 bi_write_mask(bi_instr *I)
 {
-   uint64_t mask = 0;
+   bi_regmask mask = 0;
 
    bi_foreach_dest(I, d) {
       assert(I->dest[d].type == BI_INDEX_REGISTER);
@@ -79,7 +77,7 @@ bi_write_mask(bi_instr *I)
       unsigned reg = I->dest[d].value;
       unsigned count = bi_count_write_registers(I, d);
 
-      mask |= (BITFIELD64_MASK(count) << reg);
+      mask |= (bi_reg_mask(count) << reg);
    }
 
    return mask;
@@ -101,14 +99,14 @@ g2_reuse_center_position(bi_context *ctx)
 {
    bi_foreach_block(ctx, block) {
       bi_instr *prev = NULL;
-      uint64_t written = 0;
+      bi_regmask written = 0;
       bi_foreach_instr_in_block(block, I) {
          if (!g2_center_varying(I)) {
             prev = NULL;
             continue;
          }
 
-         uint64_t dest = bi_write_mask(I);
+         bi_regmask dest = bi_write_mask(I);
          if (prev && prev->slot != I->slot && !(written & dest))
             I->update = BI_UPDATE_RETRIEVE;
          else
@@ -275,7 +273,7 @@ bi_pop_slot(struct bi_scoreboard_state *st, unsigned slot)
 /* Adds a dependency on each slot writing any specified register */
 
 static uint8_t MUST_CHECK
-bi_depend_on_writers(struct bi_scoreboard_state *st, uint64_t regmask)
+bi_depend_on_writers(struct bi_scoreboard_state *st, bi_regmask regmask)
 {
    uint8_t slots = 0;
 
@@ -624,7 +622,7 @@ g2_advance_vertex_loads(bi_context *ctx)
          if (I->flow || !g2_vertex_read(I) || !g2_fixed_fau(I))
             continue;
 
-         uint64_t read = bi_read_mask(I), write = bi_write_mask(I);
+         bi_regmask read = bi_read_mask(I), write = bi_write_mask(I);
          bi_instr *first = I;
          for (unsigned i = 0; i < 2 && first->link.prev != &block->instructions;
               i++) {
@@ -676,15 +674,15 @@ g2_fill_waits(bi_context *ctx, bool early_reads, bool look_through)
       struct bi_scoreboard_state st = block->scoreboard_in;
       bi_foreach_instr_in_block(block, I) {
          if (I->flow && I->op != BI_OPCODE_NOP) {
-            uint64_t pending = 0;
+            bi_regmask pending = 0;
             u_foreach_bit(slot, I->flow) {
                pending |= st.write[slot];
                st.write[slot] = 0;
             }
 
             if (pending && g2_movable_alu(I)) {
-               uint64_t writes = pending | bi_write_mask(I);
-               uint64_t reads = bi_read_mask(I);
+               bi_regmask writes = pending | bi_write_mask(I);
+               bi_regmask reads = bi_read_mask(I);
                if (look_through) {
                   for (unsigned s = 0; s < VA_NUM_GENERAL_SLOTS; ++s)
                      writes |= st.write[s];
@@ -700,7 +698,7 @@ g2_fill_waits(bi_context *ctx, bool early_reads, bool look_through)
                      break;
                   link = link->next;
 
-                  uint64_t r = bi_read_mask(J), w = bi_write_mask(J);
+                  bi_regmask r = bi_read_mask(J), w = bi_write_mask(J);
                   if (fixed || J->flow || (writes & (r | w)) || (reads & w)) {
                      if (read)
                         break;
@@ -737,7 +735,7 @@ g2_check_block(bi_context *ctx, bi_block *blk, struct bi_scoreboard_state *st, u
       uint64_t mask = g2_tls_mask(I, ctx->g2_latency);
       unsigned space = g2_memory_space(ctx, I);
       uint8_t need = 0;
-      uint64_t regs = bi_read_mask(I) | bi_write_mask(I);
+      bi_regmask regs = bi_read_mask(I) | bi_write_mask(I);
 
       for (unsigned slot = 0; slot < ARRAY_SIZE(st->write); ++slot) {
          if (st->write[slot] & regs)
@@ -830,13 +828,12 @@ va_g2_validate_flow(bi_context *ctx)
       g2_check_block(ctx, blk, &st, &bad);
 
       /* What the program declares is all a thread gets */
-      const uint64_t past = ctx->info.work_reg_count >= 64
-                               ? 0 : ~BITFIELD64_MASK(ctx->info.work_reg_count);
+      const bi_regmask past = ~bi_reg_mask(ctx->info.work_reg_count);
       /* A blend shader started by a later BLEND reads the sample ID from r1 */
       const bool keeps_r1 = ctx->arch >= 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
                             !ctx->inputs->is_blend && pan_g2_preload_direct();
       bi_foreach_instr_in_block(blk, I) {
-         if (keeps_r1 && (bi_write_mask(I) & BITFIELD64_BIT(1))) {
+         if (keeps_r1 && (bi_write_mask(I) & BI_REG_BIT(1))) {
             fprintf(stderr, "FLOW_CHECK block %u op %s overwrites the sample ID in r1\n",
                     blk->index, bi_get_opcode_props(I)->name);
             bad++;

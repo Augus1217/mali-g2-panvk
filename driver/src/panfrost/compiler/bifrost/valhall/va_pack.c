@@ -1129,6 +1129,48 @@ va_pack_instr(const bi_instr *I, unsigned arch)
    return hex;
 }
 
+/* The v14 word has six bits for a register. Pack the instruction with the low six bits, and
+ * once more with bit 1 of each register past r63 flipped (pairs stay pairs): where the two
+ * words differ is where those registers are. high gets the lowest bit of these fields. */
+static uint64_t
+va_pack_low_registers(const bi_instr *I, uint64_t *high)
+{
+   bool past = false;
+
+   bi_foreach_src(I, s)
+      past |= I->src[s].type == BI_INDEX_REGISTER && I->src[s].value >= 64;
+   bi_foreach_dest(I, d)
+      past |= I->dest[d].type == BI_INDEX_REGISTER && I->dest[d].value >= 64;
+
+   *high = 0;
+   if (!past)
+      return va_pack_instr(I, 14);
+
+   uint64_t hex[2];
+   for (unsigned i = 0; i < 2; ++i) {
+      bi_index src[BI_MAX_SRCS], dest[BI_MAX_DESTS];
+      bi_instr low = *I;
+      low.src = src;
+      low.dest = dest;
+      assert(I->nr_srcs <= ARRAY_SIZE(src) && I->nr_dests <= ARRAY_SIZE(dest));
+
+      bi_foreach_src(I, s) {
+         src[s] = I->src[s];
+         if (src[s].type == BI_INDEX_REGISTER && src[s].value >= 64)
+            src[s].value = (src[s].value - 64) ^ (i << 1);
+      }
+      bi_foreach_dest(I, d) {
+         dest[d] = I->dest[d];
+         if (dest[d].type == BI_INDEX_REGISTER && dest[d].value >= 64)
+            dest[d].value = (dest[d].value - 64) ^ (i << 1);
+      }
+      hex[i] = va_pack_instr(&low, 14);
+   }
+
+   *high = (hex[0] ^ hex[1]) >> 1;
+   return hex[0];
+}
+
 static unsigned
 va_instructions_in_block(bi_block *block)
 {
@@ -1364,7 +1406,7 @@ bi_pack_valhall(bi_context *ctx, struct util_dynarray *emission)
     * in place: no moves. */
    if (ctx->arch == 15 && !ctx->inputs->is_blend && !va_v15_preload_direct(ctx)) {
       const bi_block *first = list_first_entry(&ctx->blocks, bi_block, link);
-      uint64_t preload = first->reg_live_in;
+      uint64_t preload = (uint64_t)first->reg_live_in;
       if (ctx->stage == MESA_SHADER_FRAGMENT)
          preload |= BITFIELD64_BIT(bi_preload_reg(BI_PRELOAD_CUMULATIVE_COVERAGE, 15)) |
                     BITFIELD64_BIT(bi_preload_reg(BI_PRELOAD_RASTERIZER_COVERAGE, 15));
@@ -1417,10 +1459,12 @@ bi_pack_valhall(bi_context *ctx, struct util_dynarray *emission)
          if (I->op == BI_OPCODE_BRANCHZ_I16)
             va_lower_branch_target(ctx, block, I);
 
-         uint64_t hex = va_pack_instr(I, MIN2(ctx->arch, 14));
+         uint64_t high = 0;
+         uint64_t hex = ctx->arch == 15 ? va_pack_low_registers(I, &high)
+                                        : va_pack_instr(I, ctx->arch);
          if (ctx->arch == 15) {
             uint64_t encoded;
-            if (!va_v15_encode_from_valhall(hex, &encoded))
+            if (!va_v15_encode_registers(hex, high, &encoded))
                invalid_instruction(I, "v15 encoding stage=%u word=%016" PRIx64,
                                    ctx->stage, hex);
             /* v9-v14 always send four components, v15 as many as the vector size (bits 28-29)

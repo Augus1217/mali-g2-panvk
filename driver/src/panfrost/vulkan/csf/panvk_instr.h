@@ -47,6 +47,7 @@ struct panvk_instr_end_args {
          uint16_t group_size_x;
          uint16_t group_size_y;
          uint16_t group_size_z;
+         uint32_t shader;
       } dispatch;
 
       struct {

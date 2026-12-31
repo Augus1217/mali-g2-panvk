@@ -57,13 +57,13 @@ va_count_instr_stats(bi_instr *I, struct va_stats *stats, unsigned arch)
 {
    bi_foreach_dest(I, d) {
       if (I->dest[d].type == BI_INDEX_REGISTER)
-         stats->reg_mask |= (uint64_t)bi_writemask(I, d) << I->dest[d].value;
+         stats->reg_mask |= (bi_regmask)bi_writemask(I, d) << I->dest[d].value;
    }
    bi_foreach_src(I, s) {
       if (I->src[s].type == BI_INDEX_REGISTER) {
          unsigned pos = I->src[s].offset + I->src[s].value;
          unsigned count = bi_count_read_registers(I, s);
-         stats->reg_mask |= ((uint64_t)BITFIELD_MASK(count)) << pos;
+         stats->reg_mask |= bi_reg_mask(count) << pos;
       }
       if (I->src[s].type == BI_INDEX_FAU) {
          bi_index index = I->src[s];

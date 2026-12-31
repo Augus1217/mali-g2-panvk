@@ -13,6 +13,8 @@
 
 #include "panvk_device.h"
 #include "panvk_priv_bo.h"
+#include "util/os_time.h"
+#include "util/simple_mtx.h"
 
 #include "kmod/kbase_kmod.h"
 #include "kmod/pan_kmod.h"
@@ -32,9 +34,145 @@ panvk_g2_log_alloc(void)
    return enabled;
 }
 
+DEBUG_GET_ONCE_NUM_OPTION(g2_mem_save, "PANVK_G2_MEM_SAVE", 1)
+
+unsigned
+panvk_g2_mem_save(void)
+{
+   return debug_get_option_g2_mem_save();
+}
+
+static struct {
+   simple_mtx_t lock;
+   struct {
+      int64_t bytes, peak, count;
+   } use[PANVK_G2_LEDGER_USES];
+   int64_t idle;
+   int64_t next_ns;
+} g2_mem = {.lock = SIMPLE_MTX_INITIALIZER};
+
+void
+panvk_g2_ledger_add(enum panvk_g2_ledger_use use, int64_t bytes)
+{
+   if (likely(!pan_kmod_kbase_mem_ledger()))
+      return;
+   simple_mtx_lock(&g2_mem.lock);
+   g2_mem.use[use].bytes += bytes;
+   g2_mem.use[use].peak = MAX2(g2_mem.use[use].peak, g2_mem.use[use].bytes);
+   g2_mem.use[use].count += bytes < 0 ? -1 : 1;
+   simple_mtx_unlock(&g2_mem.lock);
+}
+
+void
+panvk_g2_ledger_idle(int64_t bytes)
+{
+   if (unlikely(pan_kmod_kbase_mem_ledger()))
+      p_atomic_add(&g2_mem.idle, bytes);
+}
+
+/* Bytes of the process's first mappings of kbase memory, those at their own GPU address: the memory of
+ * every driver in the process, but not shader code. */
+static uint64_t
+g2_mem_mapped(void)
+{
+   char line[512];
+   uint64_t sum = 0;
+   FILE *f = fopen("/proc/self/maps", "re");
+   if (!f)
+      return 0;
+   while (fgets(line, sizeof(line), f)) {
+      uint64_t start, end, offset;
+      if (sscanf(line, "%" SCNx64 "-%" SCNx64 " %*s %" SCNx64, &start, &end, &offset) == 3 &&
+          start == offset && strstr(line, "/dev/mali"))
+         sum += end - start;
+   }
+   fclose(f);
+   return sum;
+}
+
+void
+panvk_g2_ledger_report(const char *when)
+{
+   static const char *const names[PANVK_G2_LEDGER_USES] = {
+      [PANVK_G2_LEDGER_OTHER] = "other",
+      [PANVK_G2_LEDGER_APP] = "app",
+      [PANVK_G2_LEDGER_TLS] = "tls",
+      [PANVK_G2_LEDGER_WLS] = "wls",
+      [PANVK_G2_LEDGER_DESC_POOL] = "desc-pool",
+      [PANVK_G2_LEDGER_CMD_CS] = "cmd-cs",
+      [PANVK_G2_LEDGER_CMD_DESC] = "cmd-desc",
+      [PANVK_G2_LEDGER_CMD_TLS] = "cmd-tls",
+      [PANVK_G2_LEDGER_SHADER] = "shader",
+      [PANVK_G2_LEDGER_OBJECT] = "object",
+      [PANVK_G2_LEDGER_IMAGE] = "image",
+      [PANVK_G2_LEDGER_RING] = "ring",
+      [PANVK_G2_LEDGER_POLY] = "poly",
+   };
+   const double mib = 1 << 20;
+
+   if (likely(!pan_kmod_kbase_mem_ledger()))
+      return;
+
+   struct pan_kmod_kbase_mem k[PAN_KMOD_KBASE_MEM_KINDS];
+   uint64_t peak, total = 0;
+   pan_kmod_kbase_mem_stats(k, &peak);
+   for (unsigned i = 0; i < PAN_KMOD_KBASE_MEM_EXPORT; i++)
+      total += k[i].bytes;
+   mesa_logi("panvk-mem: %s kbase %.1f MiB (%" PRIu64 " bytes) peak %.1f: buffers %.1f/%" PRIu64
+             " grow %.1f/%" PRIu64 " of %.1f shader %.1f/%" PRIu64 " queues %.1f/%" PRIu64
+             " tiler %.1f/%" PRIu64,
+             when, total / mib, total, peak / mib,
+             k[PAN_KMOD_KBASE_MEM_BUFFER].bytes / mib, k[PAN_KMOD_KBASE_MEM_BUFFER].count,
+             k[PAN_KMOD_KBASE_MEM_GROW].bytes / mib, k[PAN_KMOD_KBASE_MEM_GROW].count,
+             k[PAN_KMOD_KBASE_MEM_GROW].reserved / mib,
+             k[PAN_KMOD_KBASE_MEM_EXEC].bytes / mib, k[PAN_KMOD_KBASE_MEM_EXEC].count,
+             k[PAN_KMOD_KBASE_MEM_QUEUE].bytes / mib, k[PAN_KMOD_KBASE_MEM_QUEUE].count,
+             k[PAN_KMOD_KBASE_MEM_TILER].bytes / mib, k[PAN_KMOD_KBASE_MEM_TILER].count);
+
+   /* What the uses are parts of: all that comes from pan_kmod_bo_alloc. */
+   int64_t rest = k[PAN_KMOD_KBASE_MEM_BUFFER].reserved + k[PAN_KMOD_KBASE_MEM_GROW].reserved +
+                  k[PAN_KMOD_KBASE_MEM_EXEC].reserved + k[PAN_KMOD_KBASE_MEM_EXPORT].reserved;
+   char text[768];
+   int n = 0;
+   simple_mtx_lock(&g2_mem.lock);
+   for (unsigned i = 0; i < PANVK_G2_LEDGER_USES; i++) {
+      rest -= g2_mem.use[i].bytes;
+      if (g2_mem.use[i].peak && n < (int)sizeof(text))
+         n += snprintf(text + n, sizeof(text) - n, " %s %.1f/%.1f/%" PRId64, names[i],
+                       g2_mem.use[i].bytes / mib, g2_mem.use[i].peak / mib, g2_mem.use[i].count);
+   }
+   simple_mtx_unlock(&g2_mem.lock);
+   mesa_logi("panvk-mem: use now/peak/count:%s unnamed %.1f (%" PRId64 " bytes)", n ? text : "", rest / mib,
+             rest);
+
+   const uint64_t own = k[PAN_KMOD_KBASE_MEM_BUFFER].bytes + k[PAN_KMOD_KBASE_MEM_GROW].reserved +
+                        k[PAN_KMOD_KBASE_MEM_QUEUE].bytes;
+   mesa_logi("panvk-mem: idle in command pools %.1f; dma-buf made %.1f/%" PRIu64 " imported %.1f/%" PRIu64
+             " host %.1f/%" PRIu64 "; mali mappings of the process %.1f, buffers and queues above %.1f",
+             p_atomic_read(&g2_mem.idle) / mib,
+             k[PAN_KMOD_KBASE_MEM_EXPORT].bytes / mib, k[PAN_KMOD_KBASE_MEM_EXPORT].count,
+             k[PAN_KMOD_KBASE_MEM_IMPORT].bytes / mib, k[PAN_KMOD_KBASE_MEM_IMPORT].count,
+             k[PAN_KMOD_KBASE_MEM_HOST].bytes / mib, k[PAN_KMOD_KBASE_MEM_HOST].count,
+             g2_mem_mapped() / mib, own / mib);
+}
+
+void
+panvk_g2_ledger_tick(void)
+{
+   const int64_t period = pan_kmod_kbase_mem_ledger();
+   if (likely(!period))
+      return;
+   if (period > 0) {
+      const int64_t now = os_time_get_nano(), next = p_atomic_read(&g2_mem.next_ns);
+      if (now < next || p_atomic_cmpxchg(&g2_mem.next_ns, next, now + period * 1000000000ll) != next)
+         return;
+   }
+   panvk_g2_ledger_report("submit");
+}
+
 VkResult
-panvk_priv_bo_create(struct panvk_device *dev, uint64_t size, uint32_t flags,
-                     VkSystemAllocationScope scope, struct panvk_priv_bo **out)
+panvk_priv_bo_create_for(struct panvk_device *dev, enum panvk_g2_ledger_use use, uint64_t size,
+                         uint32_t flags, VkSystemAllocationScope scope, struct panvk_priv_bo **out)
 {
    VkResult result;
    int ret;
@@ -53,6 +191,7 @@ panvk_priv_bo_create(struct panvk_device *dev, uint64_t size, uint32_t flags,
 
    priv_bo->bo = bo;
    priv_bo->dev = dev;
+   priv_bo->use = use;
 
    uint64_t total = p_atomic_add_return(&panvk_g2_priv_bytes,
                                         pan_kmod_bo_size(bo));
@@ -116,6 +255,7 @@ panvk_priv_bo_create(struct panvk_device *dev, uint64_t size, uint32_t flags,
    }
 
    p_atomic_set(&priv_bo->refcnt, 1);
+   panvk_g2_ledger_add(use, pan_kmod_bo_size(bo));
 
    *out = priv_bo;
    return VK_SUCCESS;
@@ -137,6 +277,13 @@ err_put_bo:
 err_free_priv_bo:
    vk_free(&dev->vk.alloc, priv_bo);
    return result;
+}
+
+VkResult
+panvk_priv_bo_create(struct panvk_device *dev, uint64_t size, uint32_t flags,
+                     VkSystemAllocationScope scope, struct panvk_priv_bo **out)
+{
+   return panvk_priv_bo_create_for(dev, PANVK_G2_LEDGER_OTHER, size, flags, scope, out);
 }
 
 void
@@ -196,6 +343,7 @@ panvk_priv_bo_destroy(struct panvk_priv_bo *priv_bo)
    if (bo_size >= (1 << 20) && panvk_g2_log_alloc())
       mesa_logi("panvk-alloc: priv -%" PRIu64 ", priv total %" PRIu64 " MiB",
                 bo_size, total >> 20);
+   panvk_g2_ledger_add(priv_bo->use, -(int64_t)pan_kmod_bo_size(priv_bo->bo));
 
    pan_kmod_bo_put(priv_bo->bo);
    vk_free(&dev->vk.alloc, priv_bo);

@@ -30,6 +30,16 @@ enum panvk_g2_live_slot {
    /* 0: secondary command buffers wait for everything before them (PANVK_G2_SEC_TRACK) */
    PANVK_G2_LIVE_SEC_TRACK,
    PANVK_G2_LIVE_QUEUE_REUSE,
+   /* PANVK_KBASE_DOORBELL */
+   PANVK_G2_LIVE_DOORBELL,
+   /* PANVK_KBASE_IDLE_FLUSH */
+   PANVK_G2_LIVE_IDLE_FLUSH,
+   /* PANVK_G2_PREWAKE microseconds, only for queues made with it on */
+   PANVK_G2_LIVE_PREWAKE,
+   /* PANVK_G2_SMALL_TILE, read when a command buffer begins */
+   PANVK_G2_LIVE_SMALL_TILE,
+   /* PANVK_G2_FS_TLS_WARPS, read when a command buffer begins, only for shaders made with it on */
+   PANVK_G2_LIVE_FS_TLS_WARPS,
    PANVK_G2_LIVE_COUNT = 64,
 };
 extern const volatile int32_t *panvk_g2_live_map;

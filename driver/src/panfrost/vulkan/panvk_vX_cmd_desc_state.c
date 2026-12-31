@@ -11,6 +11,7 @@
 
 #include "genxml/gen_macros.h"
 
+#include "panvk_big_stack.h"
 #include "panvk_buffer.h"
 #include "panvk_cmd_alloc.h"
 #include "panvk_cmd_buffer.h"
@@ -503,6 +504,18 @@ g2_plain_convert(struct panvk_cmd_buffer *cmdbuf, bool sets)
       panvk_per_arch(CmdBeginRendering)(cmd, &info);
 }
 
+struct plain_convert_job {
+   struct panvk_cmd_buffer *cmdbuf;
+   bool sets;
+};
+
+static void
+run_plain_convert(void *data)
+{
+   const struct plain_convert_job *job = data;
+   g2_plain_convert(job->cmdbuf, job->sets);
+}
+
 static inline void
 g2_plain_flush(struct panvk_cmd_buffer *cmdbuf, bool sets)
 {
@@ -510,8 +523,10 @@ g2_plain_flush(struct panvk_cmd_buffer *cmdbuf, bool sets)
       cmdbuf->state.g2_plain_binds = true;
       panvk_g2_plain_binds();
    }
-   if (unlikely(p_atomic_read(&to_panvk_device(cmdbuf->vk.base.device)->g2_plain.count)))
-      g2_plain_convert(cmdbuf, sets);
+   if (unlikely(p_atomic_read(&to_panvk_device(cmdbuf->vk.base.device)->g2_plain.count))) {
+      struct plain_convert_job job = {cmdbuf, sets};
+      panvk_big_stack_run(run_plain_convert, &job);
+   }
 }
 #else
 static inline void

@@ -373,6 +373,34 @@ pan_g2_spill(void)
    return debug_get_option_g2_spill();
 }
 
+/* PAN_G2_MAX_REGS (debug.mesa.pan.g2.max.regs), experiment, default 64: a v15 fragment shader
+ * that spills with 64 registers per thread can have 80 or 96 instead (bi_compile_variant_gcm()).
+ * 81 and 97 are for tests: the same, with r64 and up handed out first and each step kept.
+ * PAN_G2_REGS_GAIN (debug.mesa.pan.g2.regs.gain), default 25: a step up has to get rid of that
+ * many percent of the words the shader moves to and from the stack with 64. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_max_regs, "PAN_G2_MAX_REGS", 64)
+DEBUG_GET_ONCE_NUM_OPTION(g2_regs_gain, "PAN_G2_REGS_GAIN", 25)
+
+unsigned
+pan_g2_max_regs(void)
+{
+   const int64_t regs = debug_get_option_g2_max_regs();
+
+   return regs >= 96 ? 96 : regs >= 80 ? 80 : 64;
+}
+
+bool
+pan_g2_high_regs_first(void)
+{
+   return pan_g2_max_regs() > 64 && (debug_get_option_g2_max_regs() & 1);
+}
+
+unsigned
+pan_g2_regs_gain(void)
+{
+   return CLAMP(debug_get_option_g2_regs_gain(), 0, 100);
+}
+
 /* PAN_G2_QUAD_CLPER (debug.mesa.pan.g2.quad.clper): on v15, bit 0: quad swaps, quad broadcasts and
  * shuffle_xor by 1 to 3 are one CLPER each (g2_lower_quad_ops()). Bit 1: other shuffles, reductions
  * and scans use CLPER without loops (g2_lower_shuffle(), g2_lower_scan()), and a shuffle that
@@ -451,6 +479,10 @@ pan_g2_compiler_key(void)
    if (pan_g2_guarded_ssbo_vec2()) {
       const uint32_t guarded[] = {key, 0x47563231};
       key = _mesa_hash_data(guarded, sizeof(guarded));
+   }
+   if (pan_g2_max_regs() > 64) {
+      const uint32_t regs[] = {key, pan_g2_max_regs(), pan_g2_regs_gain(), pan_g2_high_regs_first()};
+      key = _mesa_hash_data(regs, sizeof(regs));
    }
    return key | 1;
 }

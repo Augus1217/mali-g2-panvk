@@ -35,6 +35,10 @@ pan_register_allocation(unsigned work_reg_count)
 #if PAN_ARCH >= 15
    if (work_reg_count > 32 && work_reg_count <= 48)
       return MALI_SHADER_REGISTER_ALLOCATION_48_PER_THREAD;
+   if (work_reg_count > 80)
+      return MALI_SHADER_REGISTER_ALLOCATION_96_PER_THREAD;
+   if (work_reg_count > 64)
+      return MALI_SHADER_REGISTER_ALLOCATION_80_PER_THREAD;
 #endif
    return (work_reg_count <= 32)
              ? MALI_SHADER_REGISTER_ALLOCATION_32_PER_THREAD

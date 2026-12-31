@@ -68,19 +68,38 @@ emit_tls_desc(struct panvk_tls_state *tls)
    GENX(pan_emit_tls)(&tls->info, tls->desc.cpu);
 }
 
+unsigned
+panvk_per_arch(local_storage_cores)(const struct panvk_physical_device *phys_dev)
+{
+   const struct pan_kmod_dev_props *props = &phys_dev->kmod.dev->props;
+
+#if PAN_ARCH == 15
+   /* The hardware finds a core's part by how many present cores come before it, not by core ID. Measured
+    * on XRing O3 (shader_present 0x4770777, 16 cores, IDs up to 26), for TLS and for WLS: 16 parts give
+    * the same output as 27, 15 fault, and every fault was in the part of that number, core 26 in part 15
+    * (2.71 section 350). */
+   /* A wrong guess loses the device: other masks keep the larger size unless bit 2 asks for it. */
+   if (pan_kmod_dev_is_kbase(phys_dev->kmod.dev) &&
+       ((panvk_g2_mem_save() & 4) || ((panvk_g2_mem_save() & 1) && props->shader_present == 0x4770777)))
+      return util_bitcount64(props->shader_present);
+#endif
+
+   return pan_query_core_id_range(props);
+}
+
 static void
 emit_tls(struct panvk_cmd_buffer *cmdbuf)
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(dev->vk.physical);
-   unsigned core_id_range = pan_query_core_id_range(&phys_dev->kmod.dev->props);
+   const unsigned cores = panvk_per_arch(local_storage_cores)(phys_dev);
 
    if (cmdbuf->state.tls.info.tls.size) {
       unsigned thread_tls_alloc =
          pan_query_thread_tls_alloc(&phys_dev->kmod.dev->props);
       unsigned size = pan_get_total_stack_size(cmdbuf->state.tls.info.tls.size,
-                                               thread_tls_alloc, core_id_range);
+                                               thread_tls_alloc, cores);
       unsigned shift = pan_get_stack_shift(cmdbuf->state.tls.info.tls.size);
       uint64_t gpu = 0;
 
@@ -91,8 +110,8 @@ emit_tls(struct panvk_cmd_buffer *cmdbuf)
          simple_mtx_lock(&dev->wls.lock);
          if (!dev->wls.tls[shift]) {
             struct panvk_priv_bo *bo;
-            if (panvk_priv_bo_create(
-                   dev, size,
+            if (panvk_priv_bo_create_for(
+                   dev, PANVK_G2_LEDGER_TLS, size,
                    panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_NO_MMAP),
                    VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &bo) == VK_SUCCESS)
                dev->wls.tls[shift] = bo;
@@ -3972,6 +3991,7 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
          panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
       .slab_size = 64 * 1024,
       .label = "Command buffer CS pool",
+      .use = PANVK_G2_LEDGER_CMD_CS,
       .prealloc = false,
       .owns_bos = true,
       .needs_locking = false,
@@ -3983,6 +4003,7 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
          panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
       .slab_size = 64 * 1024,
       .label = "Command buffer descriptor pool",
+      .use = PANVK_G2_LEDGER_CMD_DESC,
       .prealloc = false,
       .owns_bos = true,
       .needs_locking = false,
@@ -3995,6 +4016,7 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
          panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_NO_MMAP),
       .slab_size = 64 * 1024,
       .label = "TLS pool",
+      .use = PANVK_G2_LEDGER_CMD_TLS,
       .prealloc = false,
       .owns_bos = true,
       .needs_locking = false,
@@ -4063,6 +4085,8 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
    cmdbuf->state.g2_idvs_early_hw =
       idvs_mode == 0 ? panvk_g2_live(PANVK_G2_LIVE_IDVS_EARLY, 0) == 1
                      : cmdbuf->state.g2_idvs_early && !(idvs_mode & 4);
+   cmdbuf->state.g2_small_tile = panvk_per_arch(g2_small_tile)();
+   cmdbuf->state.g2_fs_warp_level = panvk_per_arch(g2_fs_warp_level)();
 #endif
 
    if (PANVK_DEBUG(FORCE_SIMULTANEOUS)) {

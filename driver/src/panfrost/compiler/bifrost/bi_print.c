@@ -163,7 +163,7 @@ print_clause(bi_clause *clause, struct printer *p)
 }
 
 static void
-print_scoreboard_line(unsigned slot, const char *name, uint64_t mask,
+print_scoreboard_line(unsigned slot, const char *name, bi_regmask mask,
                          FILE *fp)
 {
    if (!mask)
@@ -171,8 +171,8 @@ print_scoreboard_line(unsigned slot, const char *name, uint64_t mask,
 
    fprintf(fp, "slot %u %s:", slot, name);
 
-   u_foreach_bit64(reg, mask)
-      fprintf(fp, " r%" PRId64, reg);
+   bi_foreach_reg(reg, mask)
+      fprintf(fp, " r%u", reg);
 
    fprintf(fp, "\n");
 }
