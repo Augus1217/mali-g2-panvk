@@ -2374,8 +2374,7 @@ bi_register_allocate(bi_context *ctx)
          /* g2_try_slack() goes up to 30; a register cap can be as low as 16. */
          const unsigned k = regs_to_use - MIN2(ctx->g2_ssa_slack, regs_to_use / 2);
          bi_spill_ssa(ctx, k);
-         if (ctx->arch == 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
-             !ctx->nir->info.internal && (pan_g2_spill() & BITFIELD_BIT(14)))
+         if (bi_g2_spill_paths(ctx) && (pan_g2_spill() & BITFIELD_BIT(14)))
             bi_sink_spills(ctx, k);
          spill_count += bi_lower_spill(ctx, spill_count);
 

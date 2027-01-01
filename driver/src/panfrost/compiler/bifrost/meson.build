@@ -39,6 +39,7 @@ libpanfrost_bifrost_files = files(
   'bifrost_compile.c',
   'bifrost_nir.c',
   'bifrost_nir_g2_idvs.c',
+  'bifrost_nir_guarded_phi.c',
   'bifrost/bi_opt_message_preload.c',
   'bifrost/bi_pack.c',
   'bifrost/bi_schedule.c',

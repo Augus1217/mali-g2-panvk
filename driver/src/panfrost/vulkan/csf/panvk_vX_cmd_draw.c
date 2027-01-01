@@ -1815,6 +1815,7 @@ static bool
 has_depth_att(struct panvk_cmd_buffer *cmdbuf)
 {
    return (cmdbuf->state.gfx.render.bound_attachments &
+           panvk_used_attachments(&cmdbuf->vk) &
            MESA_VK_RP_ATTACHMENT_DEPTH_BIT) != 0;
 }
 
@@ -1822,6 +1823,7 @@ static bool
 has_stencil_att(struct panvk_cmd_buffer *cmdbuf)
 {
    return (cmdbuf->state.gfx.render.bound_attachments &
+           panvk_used_attachments(&cmdbuf->vk) &
            MESA_VK_RP_ATTACHMENT_STENCIL_BIT) != 0;
 }
 
@@ -2081,7 +2083,7 @@ prepare_blend(struct panvk_cmd_buffer *cmdbuf)
                 dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||
                 dyn_gfx_state_dirty(cmdbuf, CB_BLEND_CONSTANTS) ||
                 dyn_gfx_state_dirty(cmdbuf, COLOR_ATTACHMENT_MAP) ||
-                fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, RENDER_STATE);
+                fs_user_dirty(cmdbuf) || attachments_user_dirty(cmdbuf);
 
    if (!dirty)
       return VK_SUCCESS;
@@ -4379,7 +4381,9 @@ prepare_ds(struct panvk_cmd_buffer *cmdbuf, struct pan_earlyzs_state earlyzs)
                 dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_BIAS_FACTORS) ||
                 dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE) ||
                 dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP) ||
-                fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, OQ);
+                fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, OQ) ||
+                /* has_depth_att() and has_stencil_att() */
+                attachments_user_dirty(cmdbuf);
 
    if (!dirty)
       return VK_SUCCESS;
@@ -5137,10 +5141,15 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
    bool dcd2_dirty = fs_user_dirty(cmdbuf) ||
+                     attachments_user_dirty(cmdbuf) ||
                      dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP) ||
                      dyn_gfx_state_dirty(cmdbuf, COLOR_ATTACHMENT_MAP);
 #if PAN_ARCH >= 13
-   dcd2_dirty |= dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE) ||
+   /* The HSR fields follow the early ZS choice, which looks at occlusion queries, and
+    * any_dest_read, which looks at the blend constants. */
+   dcd2_dirty |= gfx_state_dirty(cmdbuf, OQ) ||
+                 dyn_gfx_state_dirty(cmdbuf, CB_BLEND_CONSTANTS) ||
+                 dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE) ||
                  dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_TEST_ENABLE) ||
                  dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_WRITE_ENABLE) ||
                  dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_COMPARE_OP) ||
@@ -5179,6 +5188,7 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
       dyn_gfx_state_dirty(cmdbuf, CB_BLEND_ENABLES) ||
       dyn_gfx_state_dirty(cmdbuf, CB_BLEND_EQUATIONS) ||
       dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||
+      dyn_gfx_state_dirty(cmdbuf, CB_BLEND_CONSTANTS) ||
       dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP_ENABLE) ||
       dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP) ||
       /* line mode needs primitive topology */

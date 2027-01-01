@@ -11,10 +11,10 @@
  * https://link.springer.com/content/pdf/10.1007/978-3-642-37051-9_6.pdf
  */
 
-#include "util/hash_table.h"
 #include "util/ralloc.h"
 #include "util/u_dynarray.h"
 #include "bi_builder.h"
+#include "bi_map.h"
 #include "compiler.h"
 #include "bi_opcodes.h"
 
@@ -22,11 +22,11 @@ struct repair_block {
    /* For a loop header, whether phis operands have been added */
    bool sealed;
 
-   /* Sparse map: variable name -> bi_index.
+   /* Variable name -> index in repair_ctx::values.
     *
     * Definition of a variable at the end of the block.
     */
-   struct hash_table_u64 *defs;
+   struct bi_map defs;
 };
 
 struct repair_ctx {
@@ -38,8 +38,8 @@ struct repair_ctx {
    /* Information on blocks indexed in source order */
    struct repair_block *blocks;
 
-   /* The definitions are allocated here */
-   linear_ctx *values;
+   /* The definitions, bi_index */
+   struct util_dynarray *values;
 };
 
 static inline struct repair_block *
@@ -61,9 +61,9 @@ record_write(struct repair_ctx *ctx, bi_block *block, unsigned node,
    val.neg = false;
    val.abs = false;
 
-   bi_index *copy = linear_alloc(ctx->values, bi_index);
-   *copy = val;
-   _mesa_hash_table_u64_insert(repair_block(ctx, block)->defs, node, copy);
+   bi_map_set(&repair_block(ctx, block)->defs, node,
+              util_dynarray_num_elements(ctx->values, bi_index));
+   util_dynarray_append(ctx->values, val);
 }
 
 static void add_phi_operands(struct repair_ctx *ctx, bi_block *block,
@@ -76,12 +76,10 @@ resolve_read(struct repair_ctx *ctx, bi_block *block, bi_index node)
 
    /* Local value numbering */
    assert(node.type == BI_INDEX_NORMAL);
-   bi_index *local = _mesa_hash_table_u64_search(rb->defs, node.value);
+   const uint32_t local = bi_map_get(&rb->defs, node.value);
 
-   if (local) {
-      assert(!bi_is_null(*local));
-      return *local;
-   }
+   if (local != BI_MAP_NONE)
+      return *util_dynarray_element(ctx->values, bi_index, local);
 
    /* Global value numbering. readValueRecursive in the paper */
    unsigned nr_preds = bi_num_predecessors(block);
@@ -173,90 +171,106 @@ seal_loop_headers(struct repair_ctx *ctx, struct bi_block *exit)
    }
 }
 
+/* What took the place of a value. Null if it is still there. */
+static bi_index
+trivial_phi_value(bi_index *remap, unsigned value)
+{
+   bi_index v = remap[value];
+   if (bi_is_null(v))
+      return v;
+
+   while (!bi_is_null(remap[v.value]))
+      v = remap[v.value];
+
+   /* Shorten the chain for the next time */
+   while (remap[value].value != v.value) {
+      const unsigned next = remap[value].value;
+      remap[value] = v;
+      value = next;
+   }
+   return v;
+}
+
 static void
 bi_opt_trivial_phi(bi_context *ctx)
 {
+   /* What a removed phi was replaced with */
    bi_index *remap = calloc(ctx->ssa_alloc, sizeof(*remap));
 
-   /* The round in which the phi was removed, 0 if it is still there */
-   unsigned *removed = calloc(ctx->ssa_alloc, sizeof(*removed));
-
-   for (unsigned round = 1;; ++round) {
-      bool progress = false;
-
-      bi_foreach_block(ctx, block) {
-         bi_foreach_phi_in_block_safe(block, phi) {
-            bi_index same = bi_null();
-            bool all_same = true;
-
-            bi_foreach_src(phi, s) {
-               const bi_index src = phi->src[s];
-               /* TODO: Handle cycles faster */
-               if (bi_is_ssa(src) && removed[src.value] == round) {
-                  all_same = false;
-                  break;
-               }
-
-               /* Same value or self-reference */
-               if (bi_is_equiv(src, same) ||
-                   bi_is_equiv(src, phi->dest[0]))
-                  continue;
-
-               if (!bi_is_null(same)) {
-                  all_same = false;
-                  break;
-               }
-
-               same = src;
-            }
-
-            /* Only optimize trivial phis with normal sources. It is possible
-             * to optimize something like `phi #0, #0` but...
-             *
-             * 1. It would inadvently propagate constants which may be invalid.
-             *    Copyprop knows the rules for this, but we don't here.
-             *
-             * 2. These trivial phis should be optimized at the NIR level. This
-             *    pass is just to clean up spilling.
-             *
-             * So skip them for correctness in case NIR misses something (which
-             * can happen depending on pass order).
-             */
-            if (all_same && same.type == BI_INDEX_NORMAL) {
-               remap[phi->dest[0].value] = same;
-               removed[phi->dest[0].value] = round;
-               bi_remove_instruction(phi);
-               progress = true;
-            }
-         }
-      }
-
-      if (!progress)
-         break;
-
-      /* The next round only looks at phis */
-      bi_foreach_block(ctx, block) {
-         bi_foreach_phi_in_block(block, phi) {
-            bi_foreach_ssa_src(phi, s) {
-               if (removed[phi->src[s].value] == round)
-                  bi_replace_src(phi, s, remap[phi->src[s].value]);
-            }
-         }
-      }
+   /* The phis that are still there, in order */
+   struct util_dynarray phis = UTIL_DYNARRAY_INIT;
+   bi_foreach_block(ctx, block) {
+      bi_foreach_phi_in_block(block, phi)
+         util_dynarray_append(&phis, phi);
    }
 
-   /* What a phi was replaced with may have gone in a later round */
+   bool progress = true;
+   while (progress) {
+      bi_instr **kept = util_dynarray_begin(&phis);
+      progress = false;
+
+      util_dynarray_foreach(&phis, bi_instr *, it) {
+         bi_instr *phi = *it;
+         bi_index same = bi_null();
+         bool all_same = true;
+
+         bi_foreach_ssa_src(phi, s) {
+            const bi_index now = trivial_phi_value(remap, phi->src[s].value);
+            if (!bi_is_null(now))
+               bi_replace_src(phi, s, now);
+         }
+
+         bi_foreach_src(phi, s) {
+            const bi_index src = phi->src[s];
+
+            /* Same value or self-reference */
+            if (bi_is_equiv(src, same) ||
+                bi_is_equiv(src, phi->dest[0]))
+               continue;
+
+            if (!bi_is_null(same)) {
+               all_same = false;
+               break;
+            }
+
+            same = src;
+         }
+
+         /* Only optimize trivial phis with normal sources. It is possible
+          * to optimize something like `phi #0, #0` but...
+          *
+          * 1. It would inadvently propagate constants which may be invalid.
+          *    Copyprop knows the rules for this, but we don't here.
+          *
+          * 2. These trivial phis should be optimized at the NIR level. This
+          *    pass is just to clean up spilling.
+          *
+          * So skip them for correctness in case NIR misses something (which
+          * can happen depending on pass order).
+          */
+         if (all_same && same.type == BI_INDEX_NORMAL) {
+            remap[phi->dest[0].value] = same;
+            bi_remove_instruction(phi);
+            progress = true;
+         } else {
+            *kept++ = phi;
+         }
+      }
+      phis.size = (char *)kept - (char *)phis.data;
+   }
+   util_dynarray_fini(&phis);
+
    bi_foreach_instr_global(ctx, I) {
       if (I->op == BI_OPCODE_PHI)
          continue;
 
       bi_foreach_ssa_src(I, s) {
-         while (removed[I->src[s].value])
-            bi_replace_src(I, s, remap[I->src[s].value]);
+         const bi_index now = trivial_phi_value(remap, I->src[s].value);
+         if (!bi_is_null(now))
+            bi_replace_src(I, s, now);
       }
    }
 
-   free(removed);
    free(remap);
 }
 
@@ -265,11 +279,10 @@ bi_repair_ssa(bi_context *ctx)
 {
    struct repair_block *blocks =
       rzalloc_array(NULL, struct repair_block, ctx->num_blocks);
-   linear_ctx *values = linear_context(blocks);
+   struct util_dynarray values = UTIL_DYNARRAY_INIT;
 
    bi_foreach_block(ctx, block) {
-      struct repair_block *rb = &blocks[block->index];
-      rb->defs = _mesa_hash_table_u64_create(blocks);
+      bi_map_init(&blocks[block->index].defs, blocks);
    }
 
    unsigned n = ctx->ssa_alloc;
@@ -279,7 +292,7 @@ bi_repair_ssa(bi_context *ctx)
          .shader = ctx,
          .n = n,
          .blocks = blocks,
-         .values = values,
+         .values = &values,
       };
 
       bi_foreach_instr_in_block(block, I) {
@@ -344,7 +357,7 @@ bi_repair_ssa(bi_context *ctx)
                .shader = ctx,
                .n = n,
                .blocks = blocks,
-               .values = values,
+               .values = &values,
             };
 
             bi_replace_src(phi, s,
@@ -353,6 +366,7 @@ bi_repair_ssa(bi_context *ctx)
       }
    }
 
+   util_dynarray_fini(&values);
    ralloc_free(blocks);
 
    bi_opt_trivial_phi(ctx);

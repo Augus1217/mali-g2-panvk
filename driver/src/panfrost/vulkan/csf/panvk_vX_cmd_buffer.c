@@ -592,7 +592,7 @@ panvk_per_arch(g2_vt_follow_buffers)(void)
 {
    return (debug_get_option_g2_skip_clean_sites() >> 16) & 21;
 }
-/* PANVK_G2_VT_TRACK (debug.mesa.panvk.g2.vt.track), default 2274: follow by address what the
+/* PANVK_G2_VT_TRACK (debug.mesa.panvk.g2.vt.track), default 104674: follow by address what the
  * fragment and compute subqueues write, see panvk_g2_track.h. Bits 5 and 6 let the tiler run next to
  * the fragment work of earlier passes. Bit 11 lets buffer copies between passes go ahead of the
  * fragment work. Bit 0: only count which draws
@@ -613,18 +613,18 @@ panvk_per_arch(g2_vt_follow_buffers)(void)
  * Bit 8: log every 5 s how often and why a submission waited.
  * Bit 12, with bits 1 and 11: a dispatch goes ahead of the fragment and vertex/tiler work the
  * compute subqueue would wait for when it reads no buffer and no image that work writes, and
- * writes none that it touches; what a dispatch writes to storage images is listed as well. Default
- * off Android. Bit 13, with bit 12 or 14: whatever it touches, wrong, as a check of tests only.
+ * writes none that it touches; what a dispatch writes to storage images is listed as well. On by
+ * default. Bit 13, with bit 12 or 14: whatever it touches, wrong, as a check of tests only.
  * Bit 14, with bit 1 and PANVK_G2_BARRIER_SB: the same among dispatches. At a barrier the compute
  * subqueue does not wait for its own work but for what comes next that depends on it: a dispatch
  * or vkCmdFillBuffer that reads what that work wrote or writes what it touched, or anything it is
  * not known of what it touches.
  * Bit 15: a null image descriptor touches no memory, and the descriptors of small partially bound
  * bindings are null until written. Without it an array of mip levels with unused elements counts
- * as unknown memory, and what follows the dispatch waits for it. Default off Android.
+ * as unknown memory, and what follows the dispatch waits for it. On by default.
  * Bit 16: texel buffers, uniform and storage, are listed like the other buffers of a shader.
- * Without it a shader with one may touch anything. D3D11 typed buffers are texel buffers. Default
- * off Android. */
+ * Without it a shader with one may touch anything. D3D11 typed buffers are texel buffers. On by
+ * default. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_vt_track, "PANVK_G2_VT_TRACK", -1)
 
 unsigned
@@ -638,7 +638,7 @@ panvk_per_arch(g2_vt_track)(void)
       const bool set = v >= 0;
       /* 2274 = bits 1, 5, 6, 7, 11. */
       if (!set)
-         v = DETECT_OS_ANDROID ? 2274 : 2274 | 4096 | 32768 | 65536;
+         v = 2274 | 4096 | 32768 | 65536;
       mesa_logi("panvk g2: vt.track=%d (%s)", v, set ? "set" : "default");
       p_atomic_set(&value, v);
    }
@@ -2282,6 +2282,49 @@ g2_pm_barrier_ok(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
           !g2_barrier_touches_host(info);
 }
 
+/* Diagnostics: every 256th dispatch that has to wait because of a buffer it writes, with the range
+ * it hit (trackahead lines). list: which kind of access that was. */
+static void
+g2_diag_ahead_write(const struct g2_track *t, const struct panvk_descriptor_state *ds,
+                    const struct panvk_shader *cs, bool vt)
+{
+   static unsigned n;
+   const struct panvk_g2_mem_info *m = &cs->desc_info.g2_mem;
+   const struct {
+      const char *name;
+      const struct g2_ranges *r;
+   } list[] = {
+      {"frag", vt ? NULL : &t->ca[0]},
+      {"varying", vt ? NULL : &t->cv[0]},
+      {"position", vt ? NULL : &t->cp[0]},
+      {"vertex", vt ? &t->vr[0] : NULL},
+   };
+
+   if (p_atomic_inc_return(&n) % 256)
+      return;
+   for (uint32_t k = 0; k < m->count; k++) {
+      const struct panvk_g2_mem_use *u = &m->use[k];
+
+      for (uint32_t e = 0; u->write && e < u->count; e++) {
+         uint64_t lo, hi;
+
+         if (!g2_track_use_range(ds, u, e, &lo, &hi))
+            continue;
+         for (unsigned l = 0; l < ARRAY_SIZE(list); l++) {
+            if (!list[l].r || !g2_ranges_hit(list[l].r, lo, hi))
+               continue;
+            const uint32_t at = list[l].r->all ? 0 : g2_ranges_find(list[l].r, lo + 1);
+            panvk_g2_trace("trackahead vt=%u list=%s all=%u n=%u use=%u/%u%s lo=%" PRIx64
+                           " size=%" PRIu64 " hit=%" PRIx64 " hitsize=%" PRIu64,
+                           vt, list[l].name, list[l].r->all, list[l].r->count, u->set,
+                           u->index + e, u->dyn ? "d" : "", lo, hi - lo, list[l].r->r[at].lo,
+                           list[l].r->r[at].hi - list[l].r->r[at].lo);
+            return;
+         }
+      }
+   }
+}
+
 /* PANVK_G2_VT_TRACK bit 12: of the waits in mask the compute subqueue has deferred, those the
  * dispatch being recorded does not need. They stay deferred, for what is recorded next. */
 static uint32_t
@@ -2311,6 +2354,9 @@ g2_dispatch_ahead(struct panvk_cmd_buffer *cmdbuf, uint32_t mask)
       panvk_g2_rec_stat((x == vt ? PANVK_G2_REC_AHEAD_V : PANVK_G2_REC_AHEAD_F) + why);
       if (why == G2_AHEAD_OK)
          keep |= BITFIELD_BIT(x);
+      else if (why == G2_AHEAD_BUF_W && panvk_g2_diagnostics && !ah->fill[1])
+         g2_diag_ahead_write(&cmdbuf->state.g2_track, &cmdbuf->state.compute.desc_state, cs,
+                             x == vt);
    }
    ah->valid = true;
    ah->mask = mask;

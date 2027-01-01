@@ -61,9 +61,13 @@ struct copies {
 
    /* Array of derefs that can't be chased back to a variable */
    struct util_dynarray arr;
+
+   /* The copies_dynarrays this structure cloned or created */
+   struct list_head owned_arrays;
 };
 
 struct copies_dynarray {
+   /* In copies::owned_arrays of the owner or in unused_dynarrays_list */
    struct list_head node;
    struct util_dynarray arr;
 
@@ -119,6 +123,9 @@ struct copy_prop_var_state {
 
    /* List of copy structures ready for reuse */
    struct list_head unused_copy_structs_list;
+
+   /* List of copies_dynarray ready for reuse */
+   struct list_head unused_dynarrays_list;
 
    bool has_non_ssa_src_entries;
 
@@ -319,13 +326,28 @@ gather_vars_written(struct copy_prop_var_state *state,
    }
 }
 
-/* Creates a fresh dynarray */
+/* Arrays up to this many bytes are kept for reuse.  Larger ones are freed, so
+ * that the memory of a large shader stays bounded by what is in use.
+ */
+#define MAX_UNUSED_DYNARRAY_CAPACITY 8192
+
+/* Returns an empty dynarray that belongs to copies */
 static struct copies_dynarray *
-get_copies_dynarray(struct copy_prop_var_state *state)
+get_copies_dynarray(struct copy_prop_var_state *state, struct copies *copies)
 {
-   struct copies_dynarray *cp_arr =
-      ralloc(state->mem_ctx, struct copies_dynarray);
-   util_dynarray_init(&cp_arr->arr, state->mem_ctx);
+   struct copies_dynarray *cp_arr;
+   if (!list_is_empty(&state->unused_dynarrays_list)) {
+      cp_arr = list_entry(state->unused_dynarrays_list.next,
+                          struct copies_dynarray, node);
+      list_del(&cp_arr->node);
+      util_dynarray_clear(&cp_arr->arr);
+   } else {
+      cp_arr = ralloc(state->mem_ctx, struct copies_dynarray);
+      util_dynarray_init(&cp_arr->arr, state->mem_ctx);
+   }
+
+   cp_arr->owner = copies;
+   list_add(&cp_arr->node, &copies->owned_arrays);
    return cp_arr;
 }
 
@@ -348,25 +370,36 @@ clone_copies_dynarray_from_src(struct copies_dynarray *dst,
    util_dynarray_append_dynarray(&dst->arr, &src->arr);
 }
 
+static void
+free_copies_dynarray(struct copy_prop_var_state *state,
+                     struct copies_dynarray *copies_array)
+{
+   list_del(&copies_array->node);
+   if (copies_array->arr.capacity <= MAX_UNUSED_DYNARRAY_CAPACITY) {
+      list_add(&copies_array->node, &state->unused_dynarrays_list);
+      return;
+   }
+
+   util_dynarray_fini(&copies_array->arr);
+   ralloc_free(copies_array);
+}
+
 /* Frees the array of a hash table entry if this copies structure cloned or
  * created it.  Arrays inherited from the parent control flow node stay, the
  * parent still uses them.
  */
 static void
-free_owned_copies_array(struct copies *copies, struct hash_entry *ht_entry)
+free_owned_copies_array(struct copy_prop_var_state *state,
+                        struct copies *copies, struct hash_entry *ht_entry)
 {
-   if (!copies_owns_ht_entry(copies, ht_entry))
-      return;
-
-   struct copies_dynarray *copies_array = ht_entry->data;
-   util_dynarray_fini(&copies_array->arr);
-   ralloc_free(copies_array);
+   if (copies_owns_ht_entry(copies, ht_entry))
+      free_copies_dynarray(state, ht_entry->data);
 }
 
-/* Gets copies array from the hash table entry or clones the source array if
- * the hash entry contains NULL. The values are not cloned when the hash table
- * is created because its expensive to clone everything and most value will
- * never actually be accessed.
+/* Gets a copies array that may be modified: the array of the hash table entry,
+ * or a clone of it if it was inherited.  The values are not cloned when the
+ * hash table is created because it is expensive to clone everything and most
+ * arrays are never modified.  Code that only reads uses ht_entry->data.
  */
 static struct copies_dynarray *
 get_copies_array_from_ht_entry(struct copy_prop_var_state *state,
@@ -379,8 +412,7 @@ get_copies_array_from_ht_entry(struct copy_prop_var_state *state,
       copies_array = (struct copies_dynarray *)ht_entry->data;
    } else {
       /* Clone the array and set the data value for future access */
-      copies_array = get_copies_dynarray(state);
-      copies_array->owner = copies;
+      copies_array = get_copies_dynarray(state, copies);
       clone_copies_dynarray_from_src(copies_array, ht_entry->data);
       ht_entry->data = copies_array;
    }
@@ -396,8 +428,7 @@ copies_array_for_var(struct copy_prop_var_state *state,
    if (entry != NULL)
       return get_copies_array_from_ht_entry(state, copies, entry);
 
-   struct copies_dynarray *copies_array = get_copies_dynarray(state);
-   copies_array->owner = copies;
+   struct copies_dynarray *copies_array = get_copies_dynarray(state, copies);
    _mesa_hash_table_insert(&copies->ht, var, copies_array);
 
    return copies_array;
@@ -419,6 +450,45 @@ copies_array_for_deref(struct copy_prop_var_state *state,
    }
 
    return copies_array;
+}
+
+/* A list of copies that is being walked and maybe modified.  ht_entry is NULL
+ * for the copies that have no variable, which are never shared.
+ */
+struct copies_iter {
+   struct util_dynarray *arr;
+   struct hash_entry *ht_entry;
+};
+
+static struct copies_iter
+copies_iter_for_entry(struct hash_entry *ht_entry)
+{
+   return (struct copies_iter){
+      .arr = &((struct copies_dynarray *)ht_entry->data)->arr,
+      .ht_entry = ht_entry,
+   };
+}
+
+/* Makes the walked array safe to modify and returns the element at index. */
+static struct copy_entry *
+copies_iter_own(struct copy_prop_var_state *state, struct copies *copies,
+                struct copies_iter *it, unsigned index)
+{
+   if (it->ht_entry)
+      it->arr = &get_copies_array_from_ht_entry(state, copies, it->ht_entry)->arr;
+
+   return util_dynarray_element(it->arr, struct copy_entry, index);
+}
+
+/* Removes the variable from the table if it has no copies left. */
+static void
+remove_ht_entry_if_empty(struct copy_prop_var_state *state,
+                         struct copies *copies, struct hash_entry *ht_entry)
+{
+   if (((struct copies_dynarray *)ht_entry->data)->arr.size == 0) {
+      free_owned_copies_array(state, copies, ht_entry);
+      _mesa_hash_table_remove(&copies->ht, ht_entry);
+   }
 }
 
 static struct copy_entry *
@@ -469,6 +539,9 @@ is_array_deref_of_vector(const nir_deref_and_path *deref)
    return glsl_type_is_vector(parent->type);
 }
 
+/* Finds an entry without cloning inherited arrays.  The entry may belong to a
+ * parent control flow node: use update_entry_value() to change it.
+ */
 static struct copy_entry *
 lookup_entry_for_deref(struct copy_prop_var_state *state,
                        struct copies *copies,
@@ -476,8 +549,16 @@ lookup_entry_for_deref(struct copy_prop_var_state *state,
                        nir_deref_compare_result allowed_comparisons,
                        bool *equal)
 {
-   struct util_dynarray *copies_array =
-      copies_array_for_deref(state, copies, deref);
+   nir_get_deref_path(state->mem_ctx, deref);
+
+   const struct util_dynarray *copies_array = &copies->arr;
+   if (deref->_path->path[0]->deref_type == nir_deref_type_var) {
+      struct hash_entry *ht_entry =
+         _mesa_hash_table_search(&copies->ht, deref->_path->path[0]->var);
+      if (!ht_entry)
+         return NULL;
+      copies_array = &((struct copies_dynarray *)ht_entry->data)->arr;
+   }
 
    struct copy_entry *entry = NULL;
    util_dynarray_foreach(copies_array, struct copy_entry, iter) {
@@ -499,49 +580,65 @@ lookup_entry_for_deref(struct copy_prop_var_state *state,
 
 static void
 kill_source_aliases_copy_array(struct copy_prop_var_state *state,
-                               struct util_dynarray *copies_array,
+                               struct copies *copies,
+                               struct copies_iter it,
                                nir_deref_and_path *deref)
 {
-   util_dynarray_foreach_reverse(copies_array, struct copy_entry, iter) {
+   for (unsigned i = util_dynarray_num_elements(it.arr, struct copy_entry); i-- > 0;) {
+      struct copy_entry *iter =
+         util_dynarray_element(it.arr, struct copy_entry, i);
       if (iter->src.is_ssa)
          continue;
 
       nir_deref_compare_result src_comp =
          nir_compare_derefs_and_paths(state->mem_ctx, &iter->src.deref, deref);
-      if (src_comp & nir_derefs_may_alias_bit)
-         copy_entry_remove(copies_array, iter, NULL);
+      if (src_comp & nir_derefs_may_alias_bit) {
+         iter = copies_iter_own(state, copies, &it, i);
+         copy_entry_remove(it.arr, iter, NULL);
+      }
    }
 }
 
 static void
 lookup_entry_and_kill_aliases_copy_array(struct copy_prop_var_state *state,
-                                         struct util_dynarray *copies_array,
+                                         struct copies *copies,
+                                         struct copies_iter it,
                                          nir_deref_and_path *deref,
                                          unsigned write_mask,
                                          bool remove_entry,
                                          struct copy_entry **entry,
                                          bool *entry_removed)
 {
-   util_dynarray_foreach_reverse(copies_array, struct copy_entry, iter) {
+   for (unsigned i = util_dynarray_num_elements(it.arr, struct copy_entry); i-- > 0;) {
+      struct copy_entry *iter =
+         util_dynarray_element(it.arr, struct copy_entry, i);
       nir_deref_compare_result comp =
          nir_compare_derefs_and_paths(state->mem_ctx, &iter->dst, deref);
 
       if (comp & nir_derefs_equal_bit) {
          /* Make sure it is unique. */
          assert(!*entry && !*entry_removed);
+         /* The caller changes the entry it gets. */
+         iter = copies_iter_own(state, copies, &it, i);
          if (remove_entry) {
-            copy_entry_remove(copies_array, iter, NULL);
+            copy_entry_remove(it.arr, iter, NULL);
             *entry_removed = true;
          } else {
             *entry = iter;
          }
-      } else if (comp & nir_derefs_may_alias_bit) {
-         copy_entry_remove(copies_array, iter, entry);
-      } else if (!iter->src.is_ssa) {
-        nir_deref_compare_result src_comp =
-           nir_compare_derefs_and_paths(state->mem_ctx, &iter->src.deref, deref);
-        if (src_comp & nir_derefs_may_alias_bit)
-           copy_entry_remove(copies_array, iter, entry);
+         continue;
+      }
+
+      bool remove = comp & nir_derefs_may_alias_bit;
+      if (!remove && !iter->src.is_ssa) {
+         nir_deref_compare_result src_comp =
+            nir_compare_derefs_and_paths(state->mem_ctx, &iter->src.deref, deref);
+         remove = src_comp & nir_derefs_may_alias_bit;
+      }
+
+      if (remove) {
+         iter = copies_iter_own(state, copies, &it, i);
+         copy_entry_remove(it.arr, iter, entry);
       }
    }
 }
@@ -557,6 +654,7 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
 
    bool UNUSED entry_removed = false;
    struct copy_entry *entry = NULL;
+   const struct copies_iter no_var = { .arr = &copies->arr };
 
    nir_get_deref_path(state->mem_ctx, deref);
 
@@ -574,21 +672,15 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
              var->data.mode != deref->_path->path[0]->var->data.mode)
             continue;
 
-         struct copies_dynarray *copies_array =
-            get_copies_array_from_ht_entry(state, copies, ht_entry);
-
-         lookup_entry_and_kill_aliases_copy_array(state, &copies_array->arr,
+         lookup_entry_and_kill_aliases_copy_array(state, copies,
+                                                  copies_iter_for_entry(ht_entry),
                                                   deref, write_mask,
                                                   remove_entry, &entry,
                                                   &entry_removed);
-
-         if (copies_array->arr.size == 0) {
-            free_owned_copies_array(copies, ht_entry);
-            _mesa_hash_table_remove(&copies->ht, ht_entry);
-         }
+         remove_ht_entry_if_empty(state, copies, ht_entry);
       }
 
-      lookup_entry_and_kill_aliases_copy_array(state, &copies->arr, deref,
+      lookup_entry_and_kill_aliases_copy_array(state, copies, no_var, deref,
                                                write_mask, remove_entry,
                                                &entry, &entry_removed);
    } else {
@@ -599,19 +691,15 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
        * each other's destinations, so only the same-variable bucket needs
        * the full dst+src check.
        */
-      struct copies_dynarray *cpda =
-         copies_array_for_var(state, copies, write_var);
-      struct util_dynarray *copies_array = &cpda->arr;
-
-      lookup_entry_and_kill_aliases_copy_array(state, copies_array, deref,
-                                               write_mask, remove_entry,
-                                               &entry, &entry_removed);
-
-      if (copies_array->size == 0) {
-         struct hash_entry *ht_entry =
-            _mesa_hash_table_search(&copies->ht, write_var);
-         free_owned_copies_array(copies, ht_entry);
-         _mesa_hash_table_remove(&copies->ht, ht_entry);
+      struct hash_entry *write_entry =
+         _mesa_hash_table_search(&copies->ht, write_var);
+      if (write_entry) {
+         lookup_entry_and_kill_aliases_copy_array(state, copies,
+                                                  copies_iter_for_entry(write_entry),
+                                                  deref, write_mask,
+                                                  remove_entry, &entry,
+                                                  &entry_removed);
+         remove_ht_entry_if_empty(state, copies, write_entry);
       }
 
       /*
@@ -625,20 +713,15 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
             if (var == write_var || var->data.mode != write_var->data.mode)
                continue;
 
-            struct copies_dynarray *other_cpda =
-               get_copies_array_from_ht_entry(state, copies, ht_entry);
-
-            kill_source_aliases_copy_array(state, &other_cpda->arr, deref);
-
-            if (other_cpda->arr.size == 0) {
-               free_owned_copies_array(copies, ht_entry);
-               _mesa_hash_table_remove(&copies->ht, ht_entry);
-            }
+            kill_source_aliases_copy_array(state, copies,
+                                           copies_iter_for_entry(ht_entry),
+                                           deref);
+            remove_ht_entry_if_empty(state, copies, ht_entry);
          }
       }
 
       /* Non-variable entries (copies->arr) may also have stale sources. */
-      kill_source_aliases_copy_array(state, &copies->arr, deref);
+      kill_source_aliases_copy_array(state, copies, no_var, deref);
    }
 
    return entry;
@@ -672,13 +755,19 @@ get_entry_and_kill_aliases(struct copy_prop_var_state *state,
 }
 
 static void
-apply_barrier_for_modes_to_dynarr(struct util_dynarray *copies_array,
+apply_barrier_for_modes_to_dynarr(struct copy_prop_var_state *state,
+                                  struct copies *copies,
+                                  struct copies_iter it,
                                   nir_variable_mode modes)
 {
-   util_dynarray_foreach_reverse(copies_array, struct copy_entry, iter) {
+   for (unsigned i = util_dynarray_num_elements(it.arr, struct copy_entry); i-- > 0;) {
+      struct copy_entry *iter =
+         util_dynarray_element(it.arr, struct copy_entry, i);
       if (nir_deref_mode_may_be(iter->dst.instr, modes) ||
-          (!iter->src.is_ssa && nir_deref_mode_may_be(iter->src.deref.instr, modes)))
-         copy_entry_remove(copies_array, iter, NULL);
+          (!iter->src.is_ssa && nir_deref_mode_may_be(iter->src.deref.instr, modes))) {
+         iter = copies_iter_own(state, copies, &it, i);
+         copy_entry_remove(it.arr, iter, NULL);
+      }
    }
 }
 
@@ -687,13 +776,13 @@ apply_barrier_for_modes(struct copy_prop_var_state *state,
                         struct copies *copies, nir_variable_mode modes)
 {
    hash_table_foreach(&copies->ht, ht_entry) {
-      struct copies_dynarray *copies_array =
-         get_copies_array_from_ht_entry(state, copies, ht_entry);
-
-      apply_barrier_for_modes_to_dynarr(&copies_array->arr, modes);
+      apply_barrier_for_modes_to_dynarr(state, copies,
+                                        copies_iter_for_entry(ht_entry), modes);
    }
 
-   apply_barrier_for_modes_to_dynarr(&copies->arr, modes);
+   apply_barrier_for_modes_to_dynarr(state, copies,
+                                     (struct copies_iter){ .arr = &copies->arr },
+                                     modes);
 }
 
 static void
@@ -718,6 +807,45 @@ value_set_from_value(struct value *value, const struct value *from,
       value->is_ssa = false;
       value->deref = from->deref;
    }
+}
+
+/* Whether value_set_from_value() would leave the value as it is. */
+static bool
+value_already_set(const struct value *value, const struct value *from,
+                  unsigned base_index, unsigned write_mask)
+{
+   if (!value->is_ssa || !from->is_ssa)
+      return false;
+
+   u_foreach_bit(i, write_mask) {
+      if (value->ssa.def[base_index + i] != from->ssa.def[i] ||
+          value->ssa.component[base_index + i] != from->ssa.component[i])
+         return false;
+   }
+
+   return true;
+}
+
+/* Changes the value of an entry found with lookup_entry_for_deref(). */
+static void
+update_entry_value(struct copy_prop_var_state *state, struct copies *copies,
+                   nir_deref_and_path *deref, struct copy_entry *entry,
+                   const struct value *from, unsigned base_index,
+                   unsigned write_mask)
+{
+   if (value_already_set(&entry->src, from, base_index, write_mask))
+      return;
+
+   nir_deref_instr *base = nir_get_deref_path(state->mem_ctx, deref)->path[0];
+   if (base->deref_type == nir_deref_type_var) {
+      struct hash_entry *ht_entry =
+         _mesa_hash_table_search(&copies->ht, base->var);
+      struct copies_iter it = copies_iter_for_entry(ht_entry);
+      const unsigned index = entry - (struct copy_entry *)it.arr->data;
+      entry = copies_iter_own(state, copies, &it, index);
+   }
+
+   value_set_from_value(&entry->src, from, base_index, write_mask);
 }
 
 /* Try to load a single element of a vector from the copy_entry.  If the data
@@ -994,18 +1122,18 @@ invalidate_copies_for_cf_node(struct copy_prop_var_state *state,
    struct vars_written *written = ht_entry->data;
    if (written->modes) {
       hash_table_foreach(&copies->ht, ht_entry) {
-         struct copies_dynarray *copies_array =
-            get_copies_array_from_ht_entry(state, copies, ht_entry);
+         struct copies_iter it = copies_iter_for_entry(ht_entry);
 
-         util_dynarray_foreach_reverse(&copies_array->arr, struct copy_entry, entry) {
-            if (nir_deref_mode_may_be(entry->dst.instr, written->modes))
-               copy_entry_remove(&copies_array->arr, entry, NULL);
+         for (unsigned i = util_dynarray_num_elements(it.arr, struct copy_entry); i-- > 0;) {
+            struct copy_entry *entry =
+               util_dynarray_element(it.arr, struct copy_entry, i);
+            if (nir_deref_mode_may_be(entry->dst.instr, written->modes)) {
+               entry = copies_iter_own(state, copies, &it, i);
+               copy_entry_remove(it.arr, entry, NULL);
+            }
          }
 
-         if (copies_array->arr.size == 0) {
-            free_owned_copies_array(copies, ht_entry);
-            _mesa_hash_table_remove(&copies->ht, ht_entry);
-         }
+         remove_ht_entry_if_empty(state, copies, ht_entry);
       }
 
       util_dynarray_foreach_reverse(&copies->arr, struct copy_entry, entry) {
@@ -1251,8 +1379,8 @@ copy_prop_vars_block(struct copy_prop_var_state *state,
          /* Update the entry with the value of the load.  This way
           * we can potentially remove subsequent loads.
           */
-         value_set_from_value(&entry->src, &value, vec_index,
-                              (1 << intrin->num_components) - 1);
+         update_entry_value(state, copies, &vec_src, entry, &value, vec_index,
+                            (1 << intrin->num_components) - 1);
          break;
       }
 
@@ -1514,6 +1642,7 @@ get_copies_structure(struct copy_prop_var_state *state)
       copies = ralloc(state->mem_ctx, struct copies);
       copies->ht.table = NULL;
       util_dynarray_init(&copies->arr, state->mem_ctx);
+      list_inithead(&copies->owned_arrays);
    } else {
       copies = list_entry(state->unused_copy_structs_list.next,
                           struct copies, node);
@@ -1531,8 +1660,9 @@ clear_copies_structure(struct copy_prop_var_state *state,
     * until the end of the pass costs one copy of the table for each control
     * flow node, which is gigabytes for large shaders with many branches.
     */
-   hash_table_foreach(&copies->ht, ht_entry)
-      free_owned_copies_array(copies, ht_entry);
+   list_for_each_entry_safe(struct copies_dynarray, copies_array,
+                            &copies->owned_arrays, node)
+      free_copies_dynarray(state, copies_array);
    _mesa_hash_table_clear(&copies->ht, NULL);
 
    list_add(&copies->node, &state->unused_copy_structs_list);
@@ -1648,6 +1778,7 @@ nir_copy_prop_vars_impl(nir_function_impl *impl)
    };
    _mesa_pointer_hash_table_init(&state.vars_written_map, mem_ctx);
    list_inithead(&state.unused_copy_structs_list);
+   list_inithead(&state.unused_dynarrays_list);
 
    gather_vars_written(&state, NULL, &impl->cf_node);
 

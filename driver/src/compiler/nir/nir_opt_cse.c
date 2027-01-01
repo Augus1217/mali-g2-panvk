@@ -167,7 +167,12 @@ nir_opt_cse_impl(nir_function_impl *impl)
    struct set instr_set;
    nir_instr_set_init(&instr_set, NULL);
 
-   _mesa_set_resize(&instr_set, impl->ssa_alloc);
+   /* Not impl->ssa_alloc: that also counts the values that are gone, which can be most of them, and
+    * a large sparse table misses the cache on every access. */
+   unsigned num_instrs = 0;
+   nir_foreach_block(block, impl)
+      num_instrs += exec_list_length(&block->instr_list);
+   _mesa_set_resize(&instr_set, num_instrs);
 
    struct set per_block_set = { 0 };
 

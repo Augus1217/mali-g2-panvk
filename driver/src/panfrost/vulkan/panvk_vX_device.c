@@ -17,6 +17,7 @@
 
 #include "vk_cmd_enqueue_entrypoints.h"
 #include "panvk_big_stack.h"
+#include "panvk_g2_bincache.h"
 #include "panvk_g2_pgo.h"
 #include "panvk_descriptor_set.h"
 #include "panvk_g2_rec.h"
@@ -848,6 +849,9 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto err_free_precomp;
    }
+#if PAN_ARCH == 15
+   device->g2_bincache = panvk_g2_bincache_create();
+#endif
 
 #if PAN_ARCH >= 10 && PAN_ARCH < 14
    result = panvk_per_arch(device_draw_context_init)(device);
@@ -930,6 +934,7 @@ err_free_draw_ctx:
    panvk_per_arch(device_draw_context_cleanup)(device);
 err_free_mem_cache:
 #endif
+   panvk_g2_bincache_destroy(device->g2_bincache);
    vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
 err_free_precomp:
    panvk_precomp_cleanup(device);
@@ -1012,6 +1017,7 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
 #endif
    panvk_bc_emu_device_finish(device);
    panvk_meta_cleanup(device);
+   panvk_g2_bincache_destroy(device->g2_bincache);
    vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
    pan_kmod_bo_put(device->sparse_mem.blackhole);
    u_printf_destroy(&device->printf.ctx);

@@ -741,6 +741,7 @@ static void
 bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies)
 {
    bool progress;
+   bool guarded_phis = arch >= 15 && (pan_g2_spill() & BITFIELD_BIT(18));
 
    do {
       progress = false;
@@ -769,6 +770,12 @@ bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies)
       NIR_PASS(progress, nir, nir_opt_copy_prop);
       NIR_PASS(progress, nir, nir_opt_dce);
       NIR_PASS(progress, nir, nir_opt_cse);
+
+      /* Before the ifs become selects. Again in every round finds a little more, and takes much
+       * longer. */
+      if (guarded_phis)
+         NIR_PASS(progress, nir, bifrost_nir_opt_guarded_phis);
+      guarded_phis = false;
 
       if (arch >= 15 &&
           (pan_g2_ubo_spec() & (nir->info.stage == MESA_SHADER_FRAGMENT ? 1 : 2)))
@@ -3772,6 +3779,64 @@ bifrost_make_unified_idvs_shader(nir_shader *nir)
 }
 
 static void
+g2_collect_ifs(struct exec_list *list, struct util_dynarray *ifs)
+{
+   foreach_list_typed_reverse(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop) {
+         g2_collect_ifs(&nir_cf_node_as_loop(node)->body, ifs);
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         g2_collect_ifs(&nif->else_list, ifs);
+         g2_collect_ifs(&nif->then_list, ifs);
+         util_dynarray_append(ifs, nif);
+      }
+   }
+}
+
+/* Removes the ifs that dead code elimination left empty, last one first, each with whatever only its
+ * condition needed. In a chain of ifs where each condition comes from the if before, nir_opt_dce()
+ * and nir_opt_dead_cf() in turns remove one if per round and go through the whole shader for it:
+ * 292 rounds for a vertex shader that keeps its state in flags. */
+static bool
+g2_remove_empty_ifs(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      struct util_dynarray ifs = UTIL_DYNARRAY_INIT;
+      bool impl_progress = false;
+
+      g2_collect_ifs(&impl->body, &ifs);
+      util_dynarray_foreach(&ifs, nir_if *, it) {
+         nir_cf_node *node = &(*it)->cf_node;
+         bool empty = !nir_first_phi_in_block(nir_cf_node_as_block(nir_cf_node_next(node)));
+
+         nir_foreach_block_in_cf_node(block, node) {
+            if (!empty)
+               break;
+            nir_cf_node *next = nir_cf_node_next(&block->cf_node);
+            empty = exec_list_is_empty(&block->instr_list) &&
+                    (!next || next->type != nir_cf_node_loop);
+         }
+         if (!empty)
+            continue;
+
+         nir_def *cond = (*it)->condition.ssa;
+         nir_cf_node_remove(node);
+         if (nir_def_is_unused(cond) &&
+             (nir_def_instr(cond)->type != nir_instr_type_intrinsic ||
+              (nir_intrinsic_infos[nir_def_as_intrinsic(cond)->intrinsic].flags &
+               NIR_INTRINSIC_CAN_ELIMINATE)))
+            nir_instr_free_and_dce(nir_def_instr(cond));
+         impl_progress = true;
+      }
+      util_dynarray_fini(&ifs);
+      progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+   }
+   return progress;
+}
+
+static void
 bifrost_handle_unified_idvs_shader(nir_shader *nir, unsigned arch)
 {
    if (arch == 15 && (pan_g2_latency() & BITFIELD_BIT(19)) &&
@@ -3790,6 +3855,7 @@ bifrost_handle_unified_idvs_shader(nir_shader *nir, unsigned arch)
       progress = false;
       NIR_PASS(progress, nir, nir_opt_constant_folding);
       NIR_PASS(progress, nir, nir_opt_dce);
+      NIR_PASS(progress, nir, g2_remove_empty_ifs);
       NIR_PASS(progress, nir, nir_opt_dead_cf);
       NIR_PASS(progress, nir, nir_opt_cse);
    }

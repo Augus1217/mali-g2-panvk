@@ -74,7 +74,8 @@ pan_compute_max_thread_count(const struct pan_kmod_dev_props *props,
       aligned_reg_count = util_next_power_of_two(MAX2(work_reg_count, 4));
       assert(aligned_reg_count <= 16);
    } else {
-      aligned_reg_count = work_reg_count <= 32 ? 32 : 64;
+      /* v15 also has 80 and 96 */
+      aligned_reg_count = work_reg_count <= 32 ? 32 : MAX2(ALIGN_POT(work_reg_count, 16), 64);
    }
 
    return MIN3(props->tuned_threads_per_wg ?: props->max_threads_per_wg,

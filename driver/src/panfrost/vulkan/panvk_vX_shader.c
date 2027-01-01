@@ -26,6 +26,7 @@
 
 #include "spirv/nir_spirv.h"
 #include "util/memstream.h"
+#include "panvk_g2_bincache.h"
 #include "panvk_g2_trace.h"
 #include "util/mesa-blake3.h"
 #include "util/shader_stats.h"
@@ -35,6 +36,7 @@
 #include "util/hash_table.h"
 #include "util/u_hexdump.h"
 #include "util/u_memory.h"
+#include "util/u_thread.h"
 #include "nir_builder.h"
 #include "nir_conversion_builder.h"
 #include "nir_deref.h"
@@ -3307,14 +3309,19 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
    /* PANVK_G2_DUMP_PRE=1: each compiling thread writes the NIR it is about to compile to
     * /data/data/<package>/cache/g2pre-<tid>.nir and deletes it when the compile returns, so
     * after a crash in the compiler the files left are the shaders that were in flight.
-    * 2: keep every one, as g2pre-h<hash>.nir. tools/replay_nir reads them. Independent of
-    * PANVK_G2_DIAGNOSTICS. */
+    * 2: keep every one, as g2pre-h<hash>.nir. tools/replay_nir reads them. 3: keep none. 2 and 3
+    * also add a line to g2pre.log for each compile: stage, hash, CPU time of the back end in us,
+    * thread, size, and whether PANVK_G2_BIN_CACHE had it. With PANVK_G2_BIN_CACHE_CHECK=1 it is
+    * compiled anyway, and 2 is for a result that differs. Independent of PANVK_G2_DIAGNOSTICS. */
    static int g2_dump_pre = -1;
    if (g2_dump_pre < 0)
       g2_dump_pre = debug_get_num_option("PANVK_G2_DUMP_PRE", 0);
-   if (PAN_ARCH == 15 && (panvk_g2_diagnostics || g2_dump_pre) &&
-       (nir->info.stage == MESA_SHADER_VERTEX ||
-        nir->info.stage == MESA_SHADER_FRAGMENT)) {
+   struct panvk_g2_bincache *bincache =
+      dump_asm || nir->info.internal ? NULL : dev->g2_bincache;
+   if (PAN_ARCH == 15 &&
+       (bincache || ((panvk_g2_diagnostics || g2_dump_pre) &&
+                     (nir->info.stage == MESA_SHADER_VERTEX ||
+                      nir->info.stage == MESA_SHADER_FRAGMENT)))) {
       struct pan_compile_inputs saved_inputs = input;
       saved_inputs.model = NULL;
       saved_inputs.varying_layout = NULL;
@@ -3334,7 +3341,9 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
    /* Before the backend lowers UBO loads it promotes. */
    const bool g2_global = g2_nir_uses_global(nir);
    const bool g2_wbuf = g2_nir_writes_buffers(nir);
-   char g2_pre_path[192] = "";
+   char g2_pre_path[192] = "", g2_pre_log[192] = "";
+   uint32_t g2_pre_hash = 0;
+   int64_t g2_pre_start = 0;
 #ifdef __ANDROID__
    if (g2_dump_pre && g2_dump.data && !g2_dump.out_of_memory) {
       char pkg[128] = "";
@@ -3348,13 +3357,15 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
       if (colon)
          *colon = 0;
       if (pkg[0] && !strchr(pkg, '/')) {
-         if (g2_dump_pre == 2)
+         if (g2_dump_pre >= 2) {
+            g2_pre_hash = _mesa_hash_data(g2_dump.data, g2_dump.size);
+            snprintf(g2_pre_log, sizeof(g2_pre_log), "/data/data/%s/cache/g2pre.log", pkg);
             snprintf(g2_pre_path, sizeof(g2_pre_path), "/data/data/%s/cache/g2pre-h%08x.nir",
-                     pkg, _mesa_hash_data(g2_dump.data, g2_dump.size));
-         else
+                     pkg, g2_pre_hash);
+         } else
             snprintf(g2_pre_path, sizeof(g2_pre_path), "/data/data/%s/cache/g2pre-%d.nir", pkg,
                      (int)gettid());
-         FILE *f = fopen(g2_pre_path, "wb");
+         FILE *f = g2_dump_pre == 3 ? NULL : fopen(g2_pre_path, "wb");
          if (f) {
             fwrite(g2_dump.data, 1, g2_dump.size, f);
             fclose(f);
@@ -3364,7 +3375,48 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
       }
    }
 #endif
-   pan_shader_compile(nir, &input, &binary, &shader->info);
+   blake3_hash bin_key;
+   bool bin_hit = false;
+   if (g2_dump.out_of_memory)
+      bincache = NULL;
+   if (bincache) {
+      _mesa_blake3_compute(g2_dump.data, g2_dump.size, bin_key);
+      if (!panvk_g2_diagnostics && !g2_dump_pre) {
+         blob_finish(&g2_dump);
+         memset(&g2_dump, 0, sizeof(g2_dump));
+      }
+      bin_hit = panvk_g2_bincache_get(bincache, bin_key, &binary, &shader->info);
+   }
+   if (g2_pre_log[0])
+      g2_pre_start = util_current_thread_get_time_nano();
+   if (!bin_hit) {
+      pan_shader_compile(nir, &input, &binary, &shader->info);
+      if (bincache)
+         panvk_g2_bincache_put(bincache, bin_key, &binary, &shader->info);
+   }
+#ifdef __ANDROID__
+   if (g2_pre_log[0]) {
+      bool bin_bad = false;
+      if (bin_hit && debug_get_bool_option("PANVK_G2_BIN_CACHE_CHECK", false)) {
+         struct pan_shader_info again;
+         struct util_dynarray code = UTIL_DYNARRAY_INIT;
+
+         /* The info from before the compile, as it is in the blob */
+         memcpy(&again, g2_dump.data + 28 + sizeof(input), sizeof(again));
+         pan_shader_compile(nir, &input, &code, &again);
+         bin_bad = code.size != binary.size || memcmp(code.data, binary.data, code.size) ||
+                   memcmp(&again, &shader->info, sizeof(again));
+         util_dynarray_fini(&code);
+      }
+      FILE *f = fopen(g2_pre_log, "ab");
+      if (f) {
+         fprintf(f, "%u %08x %u %d %u %u\n", nir->info.stage, g2_pre_hash,
+                 (unsigned)((util_current_thread_get_time_nano() - g2_pre_start) / 1000),
+                 (int)gettid(), (unsigned)binary.size, bin_hit ? bin_bad ? 2 : 1 : 0);
+         fclose(f);
+      }
+   }
+#endif
    if (g2_pre_path[0] && g2_dump_pre != 2)
       unlink(g2_pre_path);
    shader->info.reads_images = g2_nir_reads_images(nir);

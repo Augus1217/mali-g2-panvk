@@ -7,10 +7,10 @@
  */
 
 #include "util/bitset.h"
-#include "util/hash_table.h"
 #include "util/ralloc.h"
 #include "util/u_dynarray.h"
 #include "util/u_qsort.h"
+#include "bi_map.h"
 #include "bi_builder.h"
 #include "bifrost_nir.h"
 #include "compiler.h"
@@ -30,9 +30,6 @@
  * next-use distance) are not stored explicitly, making the time/space
  * requirements O(live variables). This is important for performance and memory
  * usage on big shaders with many blocks.
- *
- * For now, next_uses is backed by a Mesa hash table, but it could be optimized
- * to something more specialized in the future.
  */
 #define DIST_INFINITY (UINT32_MAX)
 typedef uint32_t dist_t;
@@ -44,65 +41,48 @@ dist_sum(dist_t A, dist_t B)
 }
 
 struct next_uses {
-   struct hash_table_u64 *ht;
+   struct bi_map map;
 };
+
+static_assert(DIST_INFINITY == BI_MAP_NONE, "values that are not in the map");
 
 static void
 init_next_uses(struct next_uses *nu, void *memctx)
 {
-   nu->ht = _mesa_hash_table_u64_create(memctx);
+   bi_map_init(&nu->map, memctx);
 }
 
 static void
 destroy_next_uses(struct next_uses *nu)
 {
-   _mesa_hash_table_u64_destroy(nu->ht);
+   bi_map_fini(&nu->map);
 }
 
 static void
 clear_next_uses(struct next_uses *nu)
 {
-   _mesa_hash_table_u64_clear(nu->ht);
+   bi_map_clear(&nu->map);
 }
 
 static void
 copy_next_uses(struct next_uses *nu, const struct next_uses *from)
 {
-   clear_next_uses(nu);
-
-   hash_table_u64_foreach(from->ht, use) {
-      _mesa_hash_table_u64_insert(nu->ht, use.key, use.data);
-   }
+   bi_map_copy(&nu->map, &from->map);
 }
 
 static void
 set_next_use(struct next_uses *nu, unsigned node, dist_t dist)
 {
-   if (dist == DIST_INFINITY) {
-      _mesa_hash_table_u64_remove(nu->ht, node);
-   } else {
-      uintptr_t as_ptr = (uintptr_t)(dist + 1);
-      assert(as_ptr != 0 && "non-NULL");
-
-      _mesa_hash_table_u64_insert(nu->ht, node, (void *)as_ptr);
-   }
+   bi_map_set(&nu->map, node, dist);
 }
 
 static dist_t
 search_next_uses(const struct next_uses *nu, unsigned node)
 {
-   void *ent = _mesa_hash_table_u64_search(nu->ht, node);
-   if (!ent)
-      return DIST_INFINITY;
-
-   return ((uintptr_t)ent) - 1;
+   return bi_map_get(&nu->map, node);
 }
 
-#define foreach_next_use(nu, node, dist)                                       \
-   hash_table_u64_foreach((nu)->ht, use_)                                      \
-      for (uint32_t _terminator = 1, node = use_.key,                          \
-                    UNUSED dist = ((uintptr_t)use_.data) - 1;                  \
-           _terminator != 0; _terminator = 0)
+#define foreach_next_use(nu, node, dist) bi_map_foreach(&(nu)->map, node, dist)
 
 /*
  * Calculate the minimum of two next-use sets. Values absent from one of the
@@ -229,7 +209,23 @@ struct spill_ctx {
     * the program (PAN_G2_SPILL bit 13).
     */
    const BITSET_WORD *loop_blocks;
+
+   /* Values to leave in memory in the loop around the block, or NULL, and whether everything
+    * else live in that loop fits (PAN_G2_SPILL bit 15).
+    */
+   const struct loop_spills *loop;
 };
+
+struct loop_spills {
+   BITSET_WORD *mem;
+   bool fits;
+};
+
+static bool
+stays_in_memory(const struct spill_ctx *ctx, unsigned node)
+{
+   return ctx->loop && BITSET_TEST(ctx->loop->mem, node);
+}
 
 static inline struct spill_block *
 spill_block(struct spill_ctx *ctx, bi_block *block)
@@ -841,7 +837,7 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
                const bool is_reg = I->src[s].type == BI_INDEX_NORMAL;
 
                /* Only add live register values, and only add them once. */
-               if (!is_reg || !alive[v] || used_in_loop[v])
+               if (!is_reg || !alive[v] || used_in_loop[v] || stays_in_memory(ctx, v))
                   continue;
 
                const dist_t d = search_next_uses(&sb->next_use_in, v);
@@ -862,7 +858,7 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
    /* Find live-through values in case we want to add any. */
    if (n_ca < ctx->k) {
       for (i = 0; i < ctx->n_alloc; ++i) {
-         const bool live_through = alive[i] && !used_in_loop[i];
+         const bool live_through = alive[i] && !used_in_loop[i] && !stays_in_memory(ctx, i);
          if (live_through) {
             const dist_t d = search_next_uses(&sb->next_use_in, i);
             candidates[n_ca++] = (struct candidate){.node = i, .dist = d};
@@ -879,10 +875,9 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
    /* If the pressure caused by vars inside the loop t is < k, we have space
     * for more variables to put in W_entry. */
    const uint32_t t = max_loop_pressure - n_lt;
-   if (t < ctx->k)
-      n_ca = CLAMP(n_ca_loop + (ctx->k - t), 0, n_ca);
-   else
-      n_ca = n_ca_loop;
+   const bool all_fit = ctx->loop && ctx->loop->fits; /* See choose_loop_spills() */
+   if (!all_fit)
+      n_ca = t < ctx->k ? CLAMP(n_ca_loop + (ctx->k - t), 0, n_ca) : n_ca_loop;
 
    /* Take as much as we can. */
    for (unsigned i = 0; i < n_ca; ++i) {
@@ -932,13 +927,13 @@ compute_w_entry_usual(struct spill_ctx *ctx)
    foreach_next_use(&sb->next_use_in, i, dist) {
       if (freq[i] == bi_num_predecessors(ctx->block)) {
          insert_W(ctx, i);
-      } else if (freq[i]) {
+      } else if (freq[i] && !stays_in_memory(ctx, i)) {
          candidates[j++] = (struct candidate){.node = i, .dist = dist};
       }
    }
 
    bi_foreach_phi_in_block(ctx->block, I) {
-      bool all_found = true;
+      bool all_found = !stays_in_memory(ctx, I->dest[0].value);
 
       bi_foreach_predecessor(ctx->block, pred) {
          struct spill_block *sp = spill_block(ctx, *pred);
@@ -961,9 +956,10 @@ compute_w_entry_usual(struct spill_ctx *ctx)
 
       /* Heuristic: if any phi source is spilled, spill the whole phi. This is
        * suboptimal, but it massively reduces pointless fill/spill chains with
-       * massive phi webs.
+       * massive phi webs. In a loop where choose_loop_spills() found what to
+       * spill, the phi has a register, and only that source is filled.
        */
-      if (!all_found)
+      if (!all_found && !(ctx->loop && ctx->loop->fits && !stays_in_memory(ctx, I->dest[0].value)))
          continue;
 
       candidates[j++] = (struct candidate){
@@ -1263,6 +1259,11 @@ limit(struct spill_ctx *ctx, bi_instr *I, unsigned m)
       if (ctx->prefer_backed && next_use && next_use < DIST_INFINITY - 128 &&
           !ctx->remat[i] && BITSET_TEST(ctx->S, i))
          next_use += 128;
+
+      /* What the loop keeps in memory goes first once this block is done with it */
+      if (next_use < DIST_INFINITY && stays_in_memory(ctx, i) &&
+          ctx->next_uses[i] >= spill_block(ctx, ctx->block)->cycles)
+         next_use = DIST_INFINITY - 1;
 
       candidates[j++] = (struct candidate){
          .node = i,
@@ -1568,6 +1569,316 @@ record_ssa_defs(bi_context *ctx, bi_instr **defs, bi_block **blocks)
 }
 
 /*
+ * PAN_G2_SPILL bit 15: choose what a loop keeps in memory.
+ *
+ * With more values live in a loop than there are registers, min_algorithm() evicts by the distance
+ * to the next use, and in a loop every value has a next use. When a few registers too many are
+ * live, it moves most of the values in and out on every iteration. Instead, choose values that are
+ * expensive to keep and cheap to have in memory all through the loop until the rest fits: first the
+ * ones only needed after the loop, then the ones with few reads. A value that changes in the loop
+ * is a web of phis, which stays in memory as a whole.
+ */
+struct loop_web {
+   uint32_t root;
+   unsigned size;
+   bool spilled; /* Already without a register in front of the loop */
+   dist_t next_use;
+   double cost;
+   BITSET_WORD *freed; /* Points where a register is free if the web is in memory */
+};
+
+static uint32_t
+web_root(uint32_t *parent, uint32_t v)
+{
+   while (parent[v] != v) {
+      parent[v] = parent[parent[v]];
+      v = parent[v];
+   }
+   return v;
+}
+
+/* Chance to reach each block from the start of the program, if branches are even */
+static double *
+block_frequencies(void *memctx, bi_context *ctx)
+{
+   double *freq = rzalloc_array(memctx, double, ctx->num_blocks);
+
+   for (unsigned pass = 0; pass < 32; ++pass) {
+      bi_foreach_block(ctx, block) {
+         double f = bi_num_predecessors(block) ? 0 : 1;
+         bi_foreach_predecessor(block, pred)
+            f += freq[(*pred)->index] / bi_num_successors(*pred);
+         freq[block->index] = f;
+      }
+   }
+   return freq;
+}
+
+static void
+take_web(const struct loop_web *webs, unsigned w, BITSET_WORD *taken, unsigned *pressure,
+         unsigned nr_points)
+{
+   unsigned p;
+
+   BITSET_SET(taken, w);
+   BITSET_FOREACH_SET(p, webs[w].freed, nr_points)
+      pressure[p] -= MIN2(pressure[p], webs[w].size);
+}
+
+static void
+record_point(struct loop_web *webs, const uint32_t *web_of, const BITSET_WORD *live, unsigned n,
+             const uint32_t *first, const uint32_t *last, unsigned point, unsigned *pressure,
+             unsigned now)
+{
+   unsigned v;
+
+   pressure[point] = now;
+   BITSET_FOREACH_SET(v, live, n) {
+      if (web_of[v] != UINT32_MAX && (point < first[v] || point > last[v]))
+         BITSET_SET(webs[web_of[v]].freed, point);
+   }
+}
+
+static struct loop_spills *
+choose_loop_spills(void *memctx, bi_context *ctx, bi_block *header, const BITSET_WORD *loop,
+                   const struct spill_block *blocks, unsigned n, const uint32_t *sizes,
+                   bi_instr **remat, const double *freq, unsigned k)
+{
+   const unsigned words = BITSET_WORDS(n);
+   void *mem = ralloc_context(NULL);
+   uint32_t *parent = ralloc_array(mem, uint32_t, n);
+   uint32_t *web_of = ralloc_array(mem, uint32_t, n);
+   BITSET_WORD *is_phi = BITSET_RZALLOC(mem, n), *live = BITSET_RZALLOC(mem, n);
+   struct loop_spills *out = NULL;
+   unsigned v, nr_points = 0;
+
+   for (v = 0; v < n; ++v) {
+      parent[v] = v;
+      web_of[v] = UINT32_MAX;
+   }
+
+   bi_foreach_block(ctx, block) {
+      if (!BITSET_TEST(loop, block->index))
+         continue;
+      nr_points++;
+      bi_foreach_instr_in_block(block, I) {
+         if (I->op == BI_OPCODE_PHI)
+            BITSET_SET(is_phi, I->dest[0].value);
+         else
+            nr_points += 2;
+      }
+   }
+
+   bi_foreach_block(ctx, block) {
+      if (!BITSET_TEST(loop, block->index))
+         continue;
+      bi_foreach_phi_in_block(block, I) {
+         bi_foreach_ssa_src(I, s) {
+            /* A source that lives on needs a place of its own */
+            if (BITSET_TEST(is_phi, I->src[s].value) &&
+                !BITSET_TEST(block->ssa_live_in, I->src[s].value))
+               parent[web_root(parent, I->src[s].value)] = web_root(parent, I->dest[0].value);
+         }
+      }
+   }
+
+   BITSET_WORD *in_register = BITSET_RZALLOC(mem, n);
+   bi_foreach_predecessor(header, pred) {
+      const struct spill_block *sp = &blocks[(*pred)->index];
+      for (unsigned i = 0; i < sp->nW_exit; ++i)
+         BITSET_SET(in_register, sp->W_exit[i]);
+   }
+
+   /* Candidates: the phis of the loop and what is live into it */
+   unsigned nr_webs = 0;
+   struct loop_web *webs = rzalloc_array(mem, struct loop_web, n);
+   for (v = 0; v < n; ++v) {
+      if (!BITSET_TEST(is_phi, v) && !BITSET_TEST(header->ssa_live_in, v))
+         continue;
+      const uint32_t root = web_root(parent, v);
+      if (web_of[root] == UINT32_MAX) {
+         web_of[root] = nr_webs;
+         webs[nr_webs++] = (struct loop_web){
+            .root = root,
+            .spilled = !BITSET_TEST(is_phi, v) && !BITSET_TEST(in_register, v),
+            .next_use = search_next_uses(&blocks[header->index].next_use_in, v),
+         };
+      }
+      web_of[v] = web_of[root];
+      webs[web_of[v]].size = MAX2(webs[web_of[v]].size, sizes[v]);
+   }
+
+   const unsigned point_words = BITSET_WORDS(nr_points);
+   if (!nr_webs || (uint64_t)nr_webs * point_words > 4 * 1024 * 1024)
+      goto done;
+
+   for (unsigned w = 0; w < nr_webs; ++w)
+      webs[w].freed = BITSET_RZALLOC(mem, nr_points);
+
+   unsigned *pressure = rzalloc_array(mem, unsigned, nr_points);
+   uint32_t *first = ralloc_array(mem, uint32_t, n), *last = rzalloc_array(mem, uint32_t, n);
+   memset(first, 0xff, n * sizeof(uint32_t));
+   unsigned point = 0;
+
+   bi_foreach_block(ctx, block) {
+      if (!BITSET_TEST(loop, block->index))
+         continue;
+
+      /* Accesses of the candidates in this block. One reload serves all reads of a block, and the
+       * value takes a register from there to the last one.
+       */
+      const double f = freq[block->index];
+      const unsigned base = point;
+      unsigned at = base + 1;
+      bi_foreach_instr_in_block(block, I) {
+         if (I->op == BI_OPCODE_PHI)
+            continue;
+         bi_foreach_ssa_src(I, s) {
+            const uint32_t u = I->src[s].value;
+            if (web_of[u] == UINT32_MAX)
+               continue;
+            if (first[u] == UINT32_MAX) {
+               first[u] = at;
+               webs[web_of[u]].cost += f * sizes[u] * (remat[u] ? 0.25 : 1);
+            }
+            last[u] = at;
+         }
+         at += 2;
+      }
+
+      /* Points of the block: its start, then before and after each instruction */
+      memcpy(live, block->ssa_live_out, words * sizeof(BITSET_WORD));
+      unsigned now = 0;
+      BITSET_FOREACH_SET(v, live, n)
+         now += sizes[v];
+
+      const unsigned end = at;
+      bi_foreach_instr_in_block_rev(block, I) {
+         if (I->op == BI_OPCODE_PHI)
+            break;
+
+         bi_foreach_ssa_dest(I, d) {
+            if (!BITSET_TEST(live, I->dest[d].value)) {
+               BITSET_SET(live, I->dest[d].value);
+               now += sizes[I->dest[d].value];
+            }
+         }
+         record_point(webs, web_of, live, n, first, last, --at, pressure, now);
+
+         bi_foreach_ssa_dest(I, d) {
+            BITSET_CLEAR(live, I->dest[d].value);
+            now -= sizes[I->dest[d].value];
+         }
+         bi_foreach_ssa_src(I, s) {
+            if (!BITSET_TEST(live, I->src[s].value)) {
+               BITSET_SET(live, I->src[s].value);
+               now += sizes[I->src[s].value];
+            }
+         }
+         record_point(webs, web_of, live, n, first, last, --at, pressure, now);
+      }
+      record_point(webs, web_of, live, n, first, last, --at, pressure, now);
+      assert(at == base);
+      point = end;
+
+      bi_foreach_instr_in_block(block, I) {
+         if (I->op == BI_OPCODE_PHI)
+            continue;
+         bi_foreach_ssa_src(I, s)
+            first[I->src[s].value] = UINT32_MAX;
+      }
+
+      /* A phi in memory is written on the edges that bring something new, and a value in memory is
+       * read where it flows into another phi.
+       */
+      bi_foreach_phi_in_block(block, I) {
+         const uint32_t to = web_of[I->dest[0].value];
+         bi_foreach_src(I, s) {
+            bi_block *pred = *util_dynarray_element(&block->predecessors, bi_block *, s);
+            const bool ssa = bi_is_ssa(I->src[s]);
+            const uint32_t from = ssa ? web_of[I->src[s].value] : UINT32_MAX;
+            if (!BITSET_TEST(loop, pred->index) || (ssa && from == to))
+               continue;
+
+            const double cost = freq[pred->index] / bi_num_successors(pred) * webs[to].size;
+            webs[to].cost += ssa ? cost : 2 * cost;
+            if (from != UINT32_MAX)
+               webs[from].cost += cost;
+         }
+      }
+   }
+   assert(point == nr_points);
+
+   out = rzalloc(memctx, struct loop_spills);
+   out->mem = BITSET_RZALLOC(memctx, n);
+   BITSET_WORD *over = BITSET_RZALLOC(mem, nr_points);
+   BITSET_WORD *taken = BITSET_RZALLOC(mem, nr_webs);
+
+   /* No reason to fill what the loop does not read */
+   for (unsigned w = 0; w < nr_webs; ++w) {
+      if (webs[w].spilled && !webs[w].cost)
+         take_web(webs, w, taken, pressure, nr_points);
+   }
+
+   while (true) {
+      bool any = false;
+      memset(over, 0, point_words * sizeof(BITSET_WORD));
+      for (unsigned p = 0; p < nr_points; ++p) {
+         if (pressure[p] > k) {
+            BITSET_SET(over, p);
+            any = true;
+         }
+      }
+      out->fits = !any;
+      if (!any)
+         break;
+
+      /* The one that costs least for each point it helps, and then the one not needed for the
+       * longest time.
+       */
+      unsigned best = UINT32_MAX;
+      double best_cost = 0;
+      for (unsigned w = 0; w < nr_webs; ++w) {
+         if (BITSET_TEST(taken, w))
+            continue;
+         unsigned helps = 0;
+         for (unsigned i = 0; i < point_words; ++i)
+            helps += util_bitcount(webs[w].freed[i] & over[i]);
+         if (!helps)
+            continue;
+
+         const double cost =
+            (webs[w].cost + (webs[w].spilled ? 0 : 0.25 * freq[header->index] * webs[w].size)) /
+            (helps * webs[w].size);
+         if (best == UINT32_MAX || cost < best_cost ||
+             (cost == best_cost && webs[w].next_use > webs[best].next_use)) {
+            best = w;
+            best_cost = cost;
+         }
+      }
+      if (best == UINT32_MAX)
+         break;
+
+      take_web(webs, best, taken, pressure, nr_points);
+   }
+
+   unsigned chosen = 0;
+   for (v = 0; v < n; ++v) {
+      if (web_of[v] != UINT32_MAX && BITSET_TEST(taken, web_of[v])) {
+         BITSET_SET(out->mem, v);
+         chosen++;
+      }
+   }
+   if (getenv("PAN_G2_RA_STATS"))
+      fprintf(stderr, "LOOP_SPILLS header=%u webs=%u values=%u fits=%u\n", header->index, nr_webs,
+              chosen, out->fits);
+
+done:
+   ralloc_free(mem);
+   return out;
+}
+
+/*
  * spill to keep the number of registers in use
  * below `k`
  * returns number of registers spilled
@@ -1584,6 +1895,7 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
 
    const unsigned fs_spill = ctx->arch == 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
                              !ctx->nir->info.internal ? pan_g2_spill() : 0;
+   const bool fix_loops = bi_g2_spill_paths(ctx) && (pan_g2_spill() & BITFIELD_BIT(15));
    const bool uniform_convert = ctx->arch == 15 && ctx->stage == MESA_SHADER_COMPUTE &&
                                 (pan_g2_spill() & BITFIELD_BIT(7));
    /* now record instructions that can be easily re-materialized */
@@ -1626,7 +1938,37 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
    unsigned *entry_freq = NULL;
    struct candidate *entry_candidates = NULL;
 
+   /* Of the outermost loop with a choice around each block. A block that leaves the loop can come before the
+    * last blocks of the loop.
+    */
+   struct loop_spills **loop_spills = NULL;
+   BITSET_WORD *loop = NULL, *in_loops = NULL;
+   const double *freq = NULL;
+   if (fix_loops) {
+      loop_spills = rzalloc_array(memctx, struct loop_spills *, ctx->num_blocks);
+      loop = BITSET_RZALLOC(memctx, ctx->num_blocks);
+      in_loops = BITSET_RZALLOC(memctx, ctx->num_blocks);
+      freq = block_frequencies(memctx, ctx);
+   }
+
    bi_foreach_block(ctx, block) {
+      /* An outermost loop, or one in a loop without a choice. The blocks in front are done. */
+      if (loop_spills && block->loop_header && !BITSET_TEST(in_loops, block->index)) {
+         bi_find_loop_blocks(ctx, block, loop);
+         struct loop_spills *spills =
+            choose_loop_spills(memctx, ctx, block, loop, blocks, n, sizes, remat, freq, k);
+         unsigned b;
+
+         /* If too much is live at once in there whatever stays in memory, evict as the need
+          * arises, and choose for the loops inside. */
+         if (!spills || spills->fits) {
+            BITSET_FOREACH_SET(b, loop, ctx->num_blocks) {
+               BITSET_SET(in_loops, b);
+               loop_spills[b] = spills;
+            }
+         }
+      }
+
       if (!entry_candidates && bi_num_predecessors(block)) {
          entry_freq = rzalloc_array(memctx, unsigned, n);
          entry_candidates = ralloc_array(memctx, struct candidate, n);
@@ -1659,6 +2001,7 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
          .entry_candidates = entry_candidates,
          .prefer_backed = fs_spill & BITFIELD_BIT(8),
          .spill_header_phi = block->loop_header && (fs_spill & BITFIELD_BIT(9)),
+         .loop = loop_spills ? loop_spills[block->index] : NULL,
       };
 
       compute_w_entry(&sctx);

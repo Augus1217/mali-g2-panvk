@@ -7152,31 +7152,79 @@ g2_compute_gcm_better(const struct valhall_stats *orig, const struct valhall_sta
 static double
 g2_path_sum(bi_context *ctx, bool tls)
 {
-   double *freq = calloc(ctx->num_blocks, sizeof(*freq));
+   /* How often each of a block's two edges is taken, how often the block runs, and one more than
+    * the last block of the loop it is the header of */
+   struct {
+      double edge[2], freq;
+      unsigned end;
+   } *b = calloc(ctx->num_blocks, sizeof(*b));
+   bi_block **blocks = calloc(ctx->num_blocks, sizeof(*blocks));
    double cost = 0;
 
-   if (!freq)
-      return 0;
+   if (!b || !blocks)
+      goto out;
 
-   freq[bi_start_block(&ctx->blocks)->index] = 1;
    bi_foreach_block(ctx, block) {
-      double f = freq[block->index];
+      blocks[block->index] = block;
+      bi_foreach_successor(block, succ) {
+         if (succ->index <= block->index)
+            b[succ->index].end = MAX2(b[succ->index].end, block->index + 1);
+      }
+   }
 
-      if (block->loop_header)
+   for (unsigned i = 0; i < ctx->num_blocks; ++i) {
+      bi_block *block = blocks[i];
+
+      /* Removed blocks leave gaps */
+      if (!block)
+         continue;
+
+      double f = block == bi_start_block(&ctx->blocks) ? 1 : 0;
+
+      bi_foreach_predecessor(block, pred) {
+         for (unsigned k = 0; k < 2 && (*pred)->index < i; ++k) {
+            if ((*pred)->successors[k] == block)
+               f += b[(*pred)->index].edge[k];
+         }
+      }
+
+      if (b[i].end)
          f *= 10;
+      b[i].freq = f;
 
       bi_foreach_instr_in_block(block, I)
          cost += tls ? f * va_direct_tls_words(I) : I->op != BI_OPCODE_NOP ? f : 0;
 
       const unsigned nr_succ = !!block->successors[0] + !!block->successors[1];
-      bi_foreach_successor(block, succ) {
-         /* A back edge brings nothing new, and one that leaves the loop leaves it once */
-         if (succ->index > block->index)
-            freq[succ->index] += f / nr_succ;
+      for (unsigned k = 0; k < 2; ++k)
+         b[i].edge[k] = block->successors[k] ? f / nr_succ : 0;
+
+      /* A loop is left as often as it is entered. Inner loops come first. */
+      for (unsigned h = i + 1; h-- > 0;) {
+         double left = 0;
+
+         if (b[h].end != i + 1)
+            continue;
+
+         for (unsigned pass = 0; pass < 2 && (!pass || left > 0); ++pass) {
+            for (unsigned e = 2 * h; e < 2 * (i + 1); ++e) {
+               const bi_block *succ = blocks[e / 2] ? blocks[e / 2]->successors[e % 2] : NULL;
+               double *edge = &b[e / 2].edge[e % 2];
+
+               if (!succ || (succ->index >= h && succ->index <= i))
+                  continue;
+               if (pass)
+                  *edge *= b[h].freq / 10 / left;
+               else
+                  left += *edge;
+            }
+         }
       }
    }
 
-   free(freq);
+out:
+   free(b);
+   free(blocks);
    return cost;
 }
 
@@ -7221,11 +7269,14 @@ g2_very_long(bi_context *ctx)
 /* gcm_nir: the same shader with value numbering turned on in global code
  * motion, or NULL. Merging equal values from sibling blocks makes them live across more of the
  * shader, which on some shaders costs a register step or new spills. reg_cap: 0, or the most
- * registers the shader may have. Returns g2_tls_words(). */
+ * registers the shader may have. Returns g2_tls_words(). wide: NULL, or where to put the
+ * register demand of a shader that is sure to be better off with more registers; then nothing
+ * is kept and the return value is minus what the first variant moves, or -1. */
 static double
 g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
                    const struct pan_compile_inputs *inputs, struct util_dynarray *binary,
-                   struct pan_shader_info *info, enum bi_idvs_mode idvs, unsigned reg_cap)
+                   struct pan_shader_info *info, enum bi_idvs_mode idvs, unsigned reg_cap,
+                   unsigned *wide)
 {
    unsigned offset = binary->size;
 
@@ -7264,6 +7315,19 @@ g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
       binary->size = offset;
       ctx = bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, lat_off, slack,
                                    slack ? 4 : 0, reg_cap, UINT_MAX);
+   }
+
+   /* What the variants below find for 64 registers would be thrown away. Beyond the upper bound
+    * even 96 may not save a quarter of the spills, and that needs the numbers of both. */
+   if (wide && (ctx->spills || ctx->fills || ctx->g2_lcra_gave_up) &&
+       ctx->g2_demand > BI_MAX_REGS + 8 && ctx->g2_demand <= 160) {
+      const double words = ctx->g2_lcra_gave_up ? 0 : g2_tls_words(ctx);
+
+      *wide = ctx->g2_demand;
+      ralloc_free(ctx);
+      *info = info_before;
+      binary->size = offset;
+      return -MAX2(words, 1);
    }
 
    /* One pass over a shader this long takes seconds, and whatever it draws is missing until it
@@ -7681,12 +7745,28 @@ g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
    }
 
    const double words = g2_tls_words(ctx);
+
+   if (words && getenv("PAN_G2_RA_STATS"))
+      fprintf(stderr, "TLS_PATH stage=%u regs=%u words=%.1f of %.1f instrs\n", nir->info.stage,
+              ctx->info.work_reg_count, words, g2_path_cost(ctx));
    ralloc_free(ctx);
    ralloc_free(sunk);
    return words;
 }
 
-/* PAN_G2_MAX_REGS: a fragment shader that spills is compiled again with 80 and 96 registers.
+/* Fragment shaders, and with PAN_G2_SPILL bit 17 compute shaders whose workgroups leave room for
+ * others on a core with 96 registers per thread */
+static bool
+g2_may_have_wide_regs(const nir_shader *nir)
+{
+   const uint16_t *size = nir->info.workgroup_size;
+
+   return nir->info.stage == MESA_SHADER_FRAGMENT ||
+          (nir->info.stage == MESA_SHADER_COMPUTE && (pan_g2_spill() & BITFIELD_BIT(17)) &&
+           !nir->info.workgroup_size_variable && size[0] * size[1] * size[2] <= 256);
+}
+
+/* PAN_G2_MAX_REGS: a shader that spills is compiled again with 80 and 96 registers.
  * With more of them fewer threads fit in a core, so each step up has to be worth it. */
 void
 bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
@@ -7696,16 +7776,31 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
 {
    const unsigned offset = binary->size;
    const struct pan_shader_info info_before = *info;
-   const double all = g2_compile_variant(nir, gcm_nir, loop_hoist, inputs, binary, info, idvs, 0);
+   const bool steps = inputs->arch == 15 && g2_may_have_wide_regs(nir) &&
+                      !nir->info.internal && !inputs->is_blend && pan_g2_max_regs() > BI_MAX_REGS;
+   unsigned demand = 0, regs = 80;
+   double words = g2_compile_variant(nir, gcm_nir, loop_hoist, inputs, binary, info, idvs, 0,
+                                     steps && !pan_g2_high_regs_first() ? &demand : NULL);
+   double all = fabs(words);
 
-   if (inputs->arch != 15 || nir->info.stage != MESA_SHADER_FRAGMENT || nir->info.internal ||
-       inputs->is_blend || !all)
+   if (words < 0) {
+      /* A demand well beyond 80 never fitted in 80 */
+      if (demand > 88 && pan_g2_max_regs() >= 96)
+         regs = 96;
+      words = g2_compile_variant(nir, gcm_nir, loop_hoist, inputs, binary, info, idvs, regs, NULL);
+      all = MAX2(all, words);
+      if (getenv("PAN_G2_RA_STATS"))
+         fprintf(stderr, "REGS_STEP demand=%u first=%u declared=%u words=%.1f of %.1f\n", demand,
+                 regs, info->work_reg_count, words, all);
+      regs += 16;
+   }
+
+   if (!steps || !words)
       return;
 
    const double least = all * pan_g2_regs_gain() / 100;
-   double words = all;
 
-   for (unsigned regs = 80; regs <= pan_g2_max_regs() && words && words >= least; regs += 16) {
+   for (; regs <= pan_g2_max_regs() && words && words >= least; regs += 16) {
       const size_t size = binary->size - offset;
       void *first = malloc(size);
       if (!first)
@@ -7717,7 +7812,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
       *info = info_before;
       binary->size = offset;
       const double left =
-         g2_compile_variant(nir, gcm_nir, loop_hoist, inputs, binary, info, idvs, regs);
+         g2_compile_variant(nir, gcm_nir, loop_hoist, inputs, binary, info, idvs, regs, NULL);
       const bool keep = pan_g2_high_regs_first() || (left < words && words - left >= least);
 
       if (getenv("PAN_G2_RA_STATS"))

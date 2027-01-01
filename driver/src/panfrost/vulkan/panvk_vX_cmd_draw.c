@@ -1190,7 +1190,9 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
 
    }
 
-   if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP))
+   /* The map holds the formats of the attachments of this pass. */
+   if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP) ||
+       gfx_state_dirty(cmdbuf, RENDER_STATE))
       prepare_iam_sysvals(cmdbuf, dirty_sysvals);
 
 #if PAN_ARCH < 9

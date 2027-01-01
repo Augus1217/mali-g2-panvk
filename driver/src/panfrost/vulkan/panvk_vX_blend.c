@@ -342,6 +342,7 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
    const VkFormat *color_attachment_formats = render->color_attachments.fmts;
    const uint8_t *color_attachment_samples = render->color_attachments.samples;
    struct panvk_blend_info *blend_info = &cmdbuf->state.gfx.cb.info;
+   const uint32_t used_attachments = panvk_used_attachments(&cmdbuf->vk);
    struct pan_blend_state bs = {
       .alpha_to_one = dyns->ms.alpha_to_one_enable,
       .logicop_enable = cb->logic_op_enable,
@@ -382,14 +383,17 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
       rt_loc[i] = loc;
       loc_rt[loc] = i;
 
-      if (!(cb->color_write_enables & BITFIELD_BIT(i)))
-         continue;
-
       if (color_attachment_formats[i] == VK_FORMAT_UNDEFINED)
          continue;
 
-      if (!cb->attachments[i].write_mask)
+      if (!(used_attachments & MESA_VK_RP_ATTACHMENT_COLOR_BIT(i)) ||
+          !(cb->color_write_enables & BITFIELD_BIT(i)) ||
+          !cb->attachments[i].write_mask) {
+         /* The shader writes it but nothing may land: what is there stays, so
+          * this draw must not kill the pixels (or the load) behind it. */
+         blend_info->any_dest_read = true;
          continue;
+      }
 
       rt->format = vk_format_to_pipe_format(color_attachment_formats[i]);
 

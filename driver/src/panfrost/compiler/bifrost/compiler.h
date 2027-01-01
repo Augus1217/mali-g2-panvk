@@ -1938,6 +1938,15 @@ void bi_record_sizes(bi_context *ctx, uint32_t *sizes);
 /* SSA spilling */
 void bi_spill_ssa(bi_context *ctx, unsigned num_registers);
 
+/* PAN_G2_SPILL bits 14 and 15 apply to a shader: fragment, and with bit 16 compute */
+static inline bool
+bi_g2_spill_paths(const bi_context *ctx)
+{
+   return ctx->arch == 15 && !ctx->nir->info.internal &&
+          (ctx->stage == MESA_SHADER_FRAGMENT ||
+           (ctx->stage == MESA_SHADER_COMPUTE && (pan_g2_spill() & BITFIELD_BIT(16))));
+}
+
 void bi_repair_ssa(bi_context *ctx);
 
 /* Reindex SSA to reduce memory usage */

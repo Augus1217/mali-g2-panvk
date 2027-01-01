@@ -365,7 +365,7 @@ pan_g2_gcm_vn(void)
  * sources it does not interfere with, and webs that are never live together share memory
  * (g2_assign_tls_locations()). 0: one slot per spilled value. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_spill, "PAN_G2_SPILL",
-                          DETECT_OS_ANDROID ? 785 : DETECT_OS_LINUX ? 787 : 771)
+                          DETECT_OS_ANDROID ? 508689 : DETECT_OS_LINUX ? 508691 : 771)
 
 unsigned
 pan_g2_spill(void)
@@ -373,12 +373,13 @@ pan_g2_spill(void)
    return debug_get_option_g2_spill();
 }
 
-/* PAN_G2_MAX_REGS (debug.mesa.pan.g2.max.regs), experiment, default 64: a v15 fragment shader
- * that spills with 64 registers per thread can have 80 or 96 instead (bi_compile_variant_gcm()).
+/* PAN_G2_MAX_REGS (debug.mesa.pan.g2.max.regs), default 96: a v15 fragment or compute shader that
+ * spills with 64 registers per thread can have 80 or 96 instead (bi_compile_variant_gcm()). 64
+ * turns it off.
  * 81 and 97 are for tests: the same, with r64 and up handed out first and each step kept.
  * PAN_G2_REGS_GAIN (debug.mesa.pan.g2.regs.gain), default 25: a step up has to get rid of that
  * many percent of the words the shader moves to and from the stack with 64. */
-DEBUG_GET_ONCE_NUM_OPTION(g2_max_regs, "PAN_G2_MAX_REGS", 64)
+DEBUG_GET_ONCE_NUM_OPTION(g2_max_regs, "PAN_G2_MAX_REGS", 96)
 DEBUG_GET_ONCE_NUM_OPTION(g2_regs_gain, "PAN_G2_REGS_GAIN", 25)
 
 unsigned

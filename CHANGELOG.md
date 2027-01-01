@@ -2,6 +2,14 @@
 
 [简体中文](CHANGELOG.zh-CN.md)
 
+## [0.1.0-preview.7](../../releases/tag/v0.1.0-preview.7) - 2026-12-31
+
+- Fixed render targets losing their contents when a draw has colour writes turned off.
+- Fixed wrong depth and colour output after an app changes what it renders to.
+- The first run after changing the driver compiles shaders much faster and reaches a steady frame rate sooner.
+- Large shaders use less memory bandwidth.
+- Compute work no longer waits for unrelated rendering.
+
 ## [0.1.0-preview.6](../../releases/tag/v0.1.0-preview.6) - 2026-12-31
 
 - Fixed Hades closing at startup in Peanuts Native.

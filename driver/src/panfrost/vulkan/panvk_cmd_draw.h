@@ -21,6 +21,7 @@
 #include "panvk_shader.h"
 
 #include "vk_command_buffer.h"
+#include "vk_device.h"
 #include "vk_format.h"
 #include "vk_meta.h"
 #include "util/u_tristate.h"
@@ -581,6 +582,23 @@ cached_fs_required(ASSERTED const struct panvk_cmd_graphics_state *state,
     dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||                             \
     dyn_gfx_state_dirty(cmdbuf, COLOR_ATTACHMENT_MAP) ||                       \
     dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE))
+
+/* The attachments the bound pipeline was created with. With
+ * dynamicRenderingUnusedAttachments the pass may have more: a draw leaves those alone.
+ * Without the feature the two must match. */
+static inline uint32_t
+panvk_used_attachments(const struct vk_command_buffer *cmd)
+{
+   if (!cmd->base.device->enabled_features.dynamicRenderingUnusedAttachments)
+      return ~0u;
+
+   return cmd->dynamic_graphics_state.rp.attachments;
+}
+
+/* The set of attachments a draw uses may have changed. */
+#define attachments_user_dirty(__cmdbuf)                                       \
+   (gfx_state_dirty(__cmdbuf, RENDER_STATE) ||                                 \
+    dyn_gfx_state_dirty(__cmdbuf, RP_ATTACHMENTS))
 
 /* After a draw, all dirty flags are cleared except the FS dirty flag which
  * needs to be set again if the draw didn't use the fragment shader. */
